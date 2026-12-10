@@ -46,26 +46,43 @@ def get_engine():
     )
 
 
-@st.cache_data(ttl=3600, show_spinner="Consultando usuarios en PostgreSQL...")
-def cargar_usuarios(limite: int | None = None) -> pd.DataFrame:
+@st.cache_data(ttl=3600, show_spinner="Calculando intersección espacial en PostgreSQL...")
+def cargar_usuarios_con_sector(limite: int | None = None) -> pd.DataFrame:
     engine = get_engine()
     limit_sql = f"LIMIT {int(limite)}" if limite else ""
 
-    # Se extraen únicamente los campos solicitados y las coordenadas desde geom
+    # Point-in-Polygon en PostGIS: asigna a cada punto el 'sector' donde cae su 'geom'
     query = text(
         f"""
-        WITH coords AS (
+        WITH usuarios_base AS (
             SELECT
-                cliente::text AS cliente,
-                predio_viv::text AS predio_viv,
-                ST_X(ST_Transform(geom, 4326)) AS lon,
-                ST_Y(ST_Transform(geom, 4326)) AS lat
-            FROM "Usuarios"."usuarios_miaa"
-            WHERE geom IS NOT NULL
+                u.cliente::text AS cliente,
+                u.predio_viv::text AS predio_viv,
+                ST_Force2D(u.geom) AS geom_2d,
+                ST_X(ST_Transform(ST_Force2D(u.geom), 4326)) AS lon,
+                ST_Y(ST_Transform(ST_Force2D(u.geom), 4326)) AS lat
+            FROM "Usuarios"."usuarios_miaa" u
+            WHERE u.geom IS NOT NULL
             {limit_sql}
+        ),
+        asignados AS (
+            SELECT DISTINCT ON (ub.cliente, ub.predio_viv, ub.lon, ub.lat)
+                ub.cliente,
+                ub.predio_viv,
+                COALESCE(NULLIF(TRIM(s.sector::text), ''), 'Sin sector') AS sector,
+                ub.lon,
+                ub.lat
+            FROM usuarios_base ub
+            LEFT JOIN "Sectorizacion"."sectores_hidr" s
+                ON s.geom IS NOT NULL
+               AND ST_Intersects(
+                   ST_Transform(ub.geom_2d, 4326),
+                   ST_Transform(ST_Force2D(s.geom), 4326)
+               )
+            ORDER BY ub.cliente, ub.predio_viv, ub.lon, ub.lat, s.sector NULLS LAST
         )
-        SELECT cliente, predio_viv, lon, lat
-        FROM coords
+        SELECT cliente, predio_viv, sector, lon, lat
+        FROM asignados
         WHERE lon BETWEEN -103.0 AND -101.5
           AND lat BETWEEN 21.5 AND 22.5;
         """
@@ -76,7 +93,7 @@ def cargar_usuarios(limite: int | None = None) -> pd.DataFrame:
 
     if df.empty:
         return pd.DataFrame(
-            columns=["cliente", "predio_viv", "lon", "lat"]
+            columns=["cliente", "predio_viv", "sector", "lon", "lat"]
         )
 
     df["lon"] = pd.to_numeric(df["lon"], errors="coerce").astype(np.float32)
@@ -85,6 +102,7 @@ def cargar_usuarios(limite: int | None = None) -> pd.DataFrame:
 
     df["cliente"] = df["cliente"].fillna("Sin dato").str.strip()
     df["predio_viv"] = df["predio_viv"].fillna("S/D").str.strip()
+    df["sector"] = df["sector"].fillna("Sin sector").str.strip()
     return df
 
 
@@ -92,7 +110,6 @@ def cargar_usuarios(limite: int | None = None) -> pd.DataFrame:
 def cargar_sectores() -> list[dict]:
     engine = get_engine()
 
-    # Solo se utilizan los campos sector y geom
     query = text(
         """
         SELECT
@@ -125,22 +142,11 @@ def cargar_sectores() -> list[dict]:
         if not coords:
             continue
 
-        # PolygonLayer espera una lista de anillos (Polygon) para cada registro
         if geom_type == "Polygon":
-            features.append(
-                {
-                    "sector": nombre_sector,
-                    "polygon": coords,
-                }
-            )
+            features.append({"sector": nombre_sector, "polygon": coords})
         elif geom_type == "MultiPolygon":
             for poly_coords in coords:
-                features.append(
-                    {
-                        "sector": nombre_sector,
-                        "polygon": poly_coords,
-                    }
-                )
+                features.append({"sector": nombre_sector, "polygon": poly_coords})
 
     return features
 
@@ -168,10 +174,15 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     with c_capas:
         mostrar_sectores = st.checkbox("Mostrar sectores_hidr", value=True)
 
-    sectores_disponibles = sorted({item["sector"] for item in sectores_data})
+    sectores_en_datos = sorted(df_base["sector"].dropna().unique().tolist())
+    sectores_en_capa = sorted({item["sector"] for item in sectores_data})
+    opciones_sector = ["Todos los sectores"] + sorted(
+        set(sectores_en_datos) | set(sectores_en_capa)
+    )
+
     sector_seleccionado = st.selectbox(
-        "Filtrar por sector",
-        options=["Todos los sectores"] + sectores_disponibles,
+        "Filtrar por sector asignado",
+        options=opciones_sector,
         index=0,
     )
 
@@ -179,23 +190,28 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
         poligonos_visibles = [
             item for item in sectores_data if item["sector"] == sector_seleccionado
         ]
+        df_view = df_base[df_base["sector"] == sector_seleccionado]
     else:
         poligonos_visibles = sectores_data
+        df_view = df_base
 
     if busqueda:
         b_lower = busqueda.lower()
         mask = (
-            df_base["cliente"].str.lower().str.contains(b_lower, na=False, regex=False)
-            | df_base["predio_viv"].str.lower().str.contains(b_lower, na=False, regex=False)
+            df_view["cliente"].str.lower().str.contains(b_lower, na=False, regex=False)
+            | df_view["predio_viv"].str.lower().str.contains(b_lower, na=False, regex=False)
         )
-        df_view = df_base.loc[mask, ["cliente", "predio_viv", "lon", "lat"]]
+        df_view = df_view.loc[mask, ["cliente", "predio_viv", "sector", "lon", "lat"]]
     else:
-        df_view = df_base
+        df_view = df_view[["cliente", "predio_viv", "sector", "lon", "lat"]]
 
-    m1, m2, m3 = st.columns(3)
+    sin_sector_count = int((df_view["sector"] == "Sin sector").sum()) if not df_view.empty else 0
+
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("Puntos en mapa", f"{len(df_view):,}")
     m2.metric("Total cargados", f"{len(df_base):,}")
-    m3.metric("Polígonos de sector", f"{len(poligonos_visibles):,}")
+    m3.metric("Polígonos visibles", f"{len(poligonos_visibles):,}")
+    m4.metric("Sin sector", f"{sin_sector_count:,}")
 
     if df_view.empty and (not mostrar_sectores or not poligonos_visibles):
         st.warning("Sin coincidencias para los filtros aplicados.")
@@ -204,7 +220,7 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     if not df_view.empty:
         lat_centro = float(df_view["lat"].mean())
         lon_centro = float(df_view["lon"].mean())
-        zoom_nivel = 15.0 if busqueda else 11.5
+        zoom_nivel = 15.0 if busqueda else (13.0 if sector_seleccionado != "Todos los sectores" else 11.5)
     else:
         lat_centro = 21.8853
         lon_centro = -102.2916
@@ -302,6 +318,6 @@ with st.sidebar:
         st.cache_data.clear()
         st.rerun()
 
-df_usuarios = cargar_usuarios(limite=limites[opcion_carga])
+df_usuarios = cargar_usuarios_con_sector(limite=limites[opcion_carga])
 sectores_data = cargar_sectores()
 render_visor_interactivo(df_usuarios, sectores_data)
