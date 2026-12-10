@@ -46,51 +46,61 @@ def get_engine():
     )
 
 
-@st.cache_data(ttl=3600, show_spinner="Calculando intersección espacial en PostgreSQL...")
+@st.cache_data(ttl=3600, show_spinner="Cruzando puntos con sectores en PostGIS...")
 def cargar_usuarios_con_sector(limite: int | None = None) -> pd.DataFrame:
     engine = get_engine()
     limit_sql = f"LIMIT {int(limite)}" if limite else ""
 
-    # Point-in-Polygon en PostGIS: asigna a cada punto el 'sector' donde cae su 'geom'
+    # 1. Preparamos sectores en 4326 una sola vez
+    # 2. Tomamos usuarios válidos y hacemos LEFT JOIN LATERAL LIMIT 1 para evitar DISTINCT ON + SORT
     query = text(
         f"""
-        WITH usuarios_base AS (
+        WITH sectores_4326 AS (
             SELECT
-                u.cliente::text AS cliente,
-                u.predio_viv::text AS predio_viv,
-                ST_Force2D(u.geom) AS geom_2d,
-                ST_X(ST_Transform(ST_Force2D(u.geom), 4326)) AS lon,
-                ST_Y(ST_Transform(ST_Force2D(u.geom), 4326)) AS lat
-            FROM "Usuarios"."usuarios_miaa" u
-            WHERE u.geom IS NOT NULL
-            {limit_sql}
+                NULLIF(TRIM(sector::text), '') AS sector,
+                ST_Transform(ST_Force2D(geom), 4326) AS geom_4326
+            FROM "Sectorizacion"."sectores_hidr"
+            WHERE geom IS NOT NULL
+              AND NULLIF(TRIM(sector::text), '') IS NOT NULL
         ),
-        asignados AS (
-            SELECT DISTINCT ON (ub.cliente, ub.predio_viv, ub.lon, ub.lat)
-                ub.cliente,
-                ub.predio_viv,
-                COALESCE(NULLIF(TRIM(s.sector::text), ''), 'Sin sector') AS sector,
-                ub.lon,
-                ub.lat
-            FROM usuarios_base ub
-            LEFT JOIN "Sectorizacion"."sectores_hidr" s
-                ON s.geom IS NOT NULL
-               AND ST_Intersects(
-                   ST_Transform(ub.geom_2d, 4326),
-                   ST_Transform(ST_Force2D(s.geom), 4326)
-               )
-            ORDER BY ub.cliente, ub.predio_viv, ub.lon, ub.lat, s.sector NULLS LAST
+        usuarios_4326 AS (
+            SELECT
+                cliente::text AS cliente,
+                predio_viv::text AS predio_viv,
+                ST_Transform(ST_Force2D(geom), 4326) AS geom_4326
+            FROM "Usuarios"."usuarios_miaa"
+            WHERE geom IS NOT NULL
+            {limit_sql}
         )
-        SELECT cliente, predio_viv, sector, lon, lat
-        FROM asignados
-        WHERE lon BETWEEN -103.0 AND -101.5
-          AND lat BETWEEN 21.5 AND 22.5;
+        SELECT
+            u.cliente,
+            u.predio_viv,
+            COALESCE(s.sector, 'Sin sector') AS sector,
+            ST_X(u.geom_4326) AS lon,
+            ST_Y(u.geom_4326) AS lat
+        FROM usuarios_4326 u
+        LEFT JOIN LATERAL (
+            SELECT sec.sector
+            FROM sectores_4326 sec
+            WHERE ST_Intersects(sec.geom_4326, u.geom_4326)
+            LIMIT 1
+        ) s ON TRUE
+        WHERE ST_X(u.geom_4326) BETWEEN -103.0 AND -101.5
+          AND ST_Y(u.geom_4326) BETWEEN 21.5 AND 22.5;
         """
     )
 
+    chunks = []
     with engine.connect() as conn:
-        df = pd.read_sql(query, conn)
+        for chunk in pd.read_sql(query, conn, chunksize=100_000):
+            chunks.append(chunk)
 
+    if not chunks:
+        return pd.DataFrame(
+            columns=["cliente", "predio_viv", "sector", "lon", "lat"]
+        )
+
+    df = pd.concat(chunks, ignore_index=True)
     if df.empty:
         return pd.DataFrame(
             columns=["cliente", "predio_viv", "sector", "lon", "lat"]
