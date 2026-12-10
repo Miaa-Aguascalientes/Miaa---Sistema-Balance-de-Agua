@@ -46,53 +46,57 @@ def get_engine():
     )
 
 
-@st.cache_data(ttl=3600, show_spinner="Cruzando puntos con sectores en PostGIS...")
+@st.cache_data(ttl=3600, show_spinner="Ejecutando cruce espacial de alta velocidad...")
 def cargar_usuarios_con_sector(limite: int | None = None) -> pd.DataFrame:
     engine = get_engine()
     limit_sql = f"LIMIT {int(limite)}" if limite else ""
 
-    # 1. Preparamos sectores en 4326 una sola vez
-    # 2. Tomamos usuarios válidos y hacemos LEFT JOIN LATERAL LIMIT 1 para evitar DISTINCT ON + SORT
+    # Cruce directo en geometría 2D nativa (sin ST_Transform dentro del JOIN)
+    # y transformación a EPSG:4326 únicamente para extraer lon/lat al final
     query = text(
         f"""
-        WITH sectores_4326 AS (
+        WITH sectores_limpios AS (
             SELECT
                 NULLIF(TRIM(sector::text), '') AS sector,
-                ST_Transform(ST_Force2D(geom), 4326) AS geom_4326
+                ST_Force2D(geom) AS geom_2d
             FROM "Sectorizacion"."sectores_hidr"
             WHERE geom IS NOT NULL
               AND NULLIF(TRIM(sector::text), '') IS NOT NULL
         ),
-        usuarios_4326 AS (
+        usuarios_limpios AS (
             SELECT
                 cliente::text AS cliente,
                 predio_viv::text AS predio_viv,
-                ST_Transform(ST_Force2D(geom), 4326) AS geom_4326
+                ST_Force2D(geom) AS geom_2d
             FROM "Usuarios"."usuarios_miaa"
             WHERE geom IS NOT NULL
             {limit_sql}
+        ),
+        cruce AS (
+            SELECT
+                u.cliente,
+                u.predio_viv,
+                COALESCE(s.sector, 'Sin sector') AS sector,
+                ST_X(ST_Transform(u.geom_2d, 4326)) AS lon,
+                ST_Y(ST_Transform(u.geom_2d, 4326)) AS lat
+            FROM usuarios_limpios u
+            LEFT JOIN LATERAL (
+                SELECT sec.sector
+                FROM sectores_limpios sec
+                WHERE ST_Intersects(sec.geom_2d, u.geom_2d)
+                LIMIT 1
+            ) s ON TRUE
         )
-        SELECT
-            u.cliente,
-            u.predio_viv,
-            COALESCE(s.sector, 'Sin sector') AS sector,
-            ST_X(u.geom_4326) AS lon,
-            ST_Y(u.geom_4326) AS lat
-        FROM usuarios_4326 u
-        LEFT JOIN LATERAL (
-            SELECT sec.sector
-            FROM sectores_4326 sec
-            WHERE ST_Intersects(sec.geom_4326, u.geom_4326)
-            LIMIT 1
-        ) s ON TRUE
-        WHERE ST_X(u.geom_4326) BETWEEN -103.0 AND -101.5
-          AND ST_Y(u.geom_4326) BETWEEN 21.5 AND 22.5;
+        SELECT cliente, predio_viv, sector, lon, lat
+        FROM cruce
+        WHERE lon BETWEEN -103.0 AND -101.5
+          AND lat BETWEEN 21.5 AND 22.5;
         """
     )
 
     chunks = []
     with engine.connect() as conn:
-        for chunk in pd.read_sql(query, conn, chunksize=100_000):
+        for chunk in pd.read_sql(query, conn, chunksize=150_000):
             chunks.append(chunk)
 
     if not chunks:
@@ -116,18 +120,18 @@ def cargar_usuarios_con_sector(limite: int | None = None) -> pd.DataFrame:
     return df
 
 
-@st.cache_data(ttl=3600, show_spinner="Consultando sectores hidráulicos...")
+@st.cache_data(ttl=3600, show_spinner="Cargando polígonos de sectores_hidr...")
 def cargar_sectores() -> list[dict]:
     engine = get_engine()
 
     query = text(
         """
         SELECT
-            sector::text AS sector,
+            NULLIF(TRIM(sector::text), '') AS sector,
             ST_AsGeoJSON(ST_Force2D(ST_Transform(geom, 4326))) AS geojson
         FROM "Sectorizacion"."sectores_hidr"
         WHERE geom IS NOT NULL
-          AND sector IS NOT NULL;
+          AND NULLIF(TRIM(sector::text), '') IS NOT NULL;
         """
     )
 
@@ -191,7 +195,7 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     )
 
     sector_seleccionado = st.selectbox(
-        "Filtrar por sector asignado",
+        "Filtrar por sector",
         options=opciones_sector,
         index=0,
     )
