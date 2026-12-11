@@ -1,7 +1,7 @@
 # ==============================================================================
 # SECCIÓN 1: Imports, configuración de página (tema claro y favicon), CSS y caché
 # Sirve para inicializar dependencias, configurar favicon y ancho completo, aplicar
-# el diseño claro tipo MIAA y preparar .cache_miaa.
+# el diseño claro tipo MIAA con tarjetas KPI visuales y preparar .cache_miaa.
 # ==============================================================================
 import gzip
 import hashlib
@@ -65,23 +65,62 @@ st.markdown(
         font-size: 0.82rem;
         color: #64748b;
     }
-    div[data-testid="stMetric"] {
+    .kpi-grid {
+        display: grid;
+        grid-template-columns: repeat(4, minmax(0, 1fr));
+        gap: 14px;
+        margin-bottom: 14px;
+    }
+    @media (max-width: 1100px) {
+        .kpi-grid {
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+        }
+    }
+    @media (max-width: 640px) {
+        .kpi-grid {
+            grid-template-columns: 1fr;
+        }
+    }
+    .kpi-card {
         background-color: #ffffff;
         border: 1px solid #e2e8f0;
+        border-left-width: 5px;
+        border-left-style: solid;
         border-radius: 10px;
         padding: 12px 16px;
-        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.05);
+        min-height: 76px;
     }
-    div[data-testid="stMetricLabel"] {
-        color: #475569 !important;
-        font-size: 0.78rem !important;
-        font-weight: 700 !important;
+    .kpi-icon-box {
+        width: 38px;
+        height: 38px;
+        flex-shrink: 0;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+    }
+    .kpi-body {
+        flex: 1;
+        text-align: center;
+        min-width: 0;
+    }
+    .kpi-label {
+        font-size: 0.72rem;
+        font-weight: 700;
+        letter-spacing: 0.04em;
+        color: #475569;
         text-transform: uppercase;
+        line-height: 1.2;
+        margin-bottom: 4px;
     }
-    div[data-testid="stMetricValue"] {
-        color: #0f172a !important;
-        font-size: 1.55rem !important;
-        font-weight: 700 !important;
+    .kpi-value {
+        font-size: 1.5rem;
+        font-weight: 800;
+        color: #0f172a;
+        line-height: 1.15;
     }
     </style>
     """,
@@ -459,11 +498,79 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
 
 
 # ==============================================================================
-# SECCIÓN 7: Mapa interactivo con control interno de capas/mapa y sectores de color
-# Sirve para construir el mapa con el panel flotante interno (radios de mapa base
-# y checkboxes de capas), pintar cada sector de un color distinto, mostrar los
-# puntos con/sin sector y listar/exportar los clientes sin sector.
+# SECCIÓN 7: Tarjetas KPI visuales y mapa rápido en Canvas con control interno
+# Sirve para renderizar las tarjetas KPI visuales, dibujar todos los puntos en
+# un lienzo Canvas de Leaflet (evitando miles de nodos SVG lentos), mantener
+# el panel flotante dentro del mapa y listar/exportar clientes sin sector.
 # ==============================================================================
+def _render_kpi_cards(
+    total_bd: int,
+    total_cargados: int,
+    poligonos_visibles: int,
+    sin_sector_count: int,
+):
+    """Dibuja 4 tarjetas KPI visuales con borde de color e ícono SVG a la izquierda."""
+    html_kpis = f"""
+    <div class="kpi-grid">
+        <div class="kpi-card" style="border-left-color: #0284c7;">
+            <div class="kpi-icon-box">
+                <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+                    <circle cx="12" cy="12" r="9" stroke="#0284c7" stroke-width="2.4"/>
+                    <circle cx="12" cy="12" r="5" stroke="#0284c7" stroke-width="2.2"/>
+                    <circle cx="12" cy="12" r="2" fill="#0284c7"/>
+                </svg>
+            </div>
+            <div class="kpi-body">
+                <div class="kpi-label">TOTAL EN BD (USUARIOS_MIAA)</div>
+                <div class="kpi-value">{total_bd:,}</div>
+            </div>
+        </div>
+
+        <div class="kpi-card" style="border-left-color: #16a34a;">
+            <div class="kpi-icon-box">
+                <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+                    <circle cx="12" cy="12" r="10" fill="#16a34a"/>
+                    <path d="M7.5 12.2L10.5 15.2L16.5 9.2" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+            </div>
+            <div class="kpi-body">
+                <div class="kpi-label">TOTAL CARGADOS</div>
+                <div class="kpi-value">{total_cargados:,}</div>
+            </div>
+        </div>
+
+        <div class="kpi-card" style="border-left-color: #0d9488;">
+            <div class="kpi-icon-box">
+                <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+                    <path d="M3 6L9 3.5L15 6L21 3.5V18L15 20.5L9 18L3 20.5V6Z" fill="#0d9488" fill-opacity="0.18" stroke="#0d9488" stroke-width="2" stroke-linejoin="round"/>
+                    <circle cx="12" cy="10.5" r="2.3" fill="#0d9488"/>
+                    <path d="M12 12.8C10.5 12.8 9.4 13.8 9.4 15.2H14.6C14.6 13.8 13.5 12.8 12 12.8Z" fill="#0d9488"/>
+                </svg>
+            </div>
+            <div class="kpi-body">
+                <div class="kpi-label">POLÍGONOS DE SECTOR</div>
+                <div class="kpi-value">{poligonos_visibles:,}</div>
+            </div>
+        </div>
+
+        <div class="kpi-card" style="border-left-color: #dc2626;">
+            <div class="kpi-icon-box">
+                <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
+                    <path d="M12 3.5L21.5 19.5H2.5L12 3.5Z" fill="#dc2626" fill-opacity="0.14" stroke="#dc2626" stroke-width="2" stroke-linejoin="round"/>
+                    <rect x="11" y="9.5" width="2" height="5.2" rx="1" fill="#dc2626"/>
+                    <circle cx="12" cy="16.8" r="1.2" fill="#dc2626"/>
+                </svg>
+            </div>
+            <div class="kpi-body">
+                <div class="kpi-label">SIN SECTOR</div>
+                <div class="kpi-value">{sin_sector_count:,}</div>
+            </div>
+        </div>
+    </div>
+    """
+    st.markdown(html_kpis, unsafe_allow_html=True)
+
+
 def _geojson_polygon_a_latlon(coords: list) -> list[list[list[float]]]:
     """Convierte coordenadas GeoJSON [lon, lat] a Folium [lat, lon] por anillo."""
     rings_latlon = []
@@ -472,19 +579,34 @@ def _geojson_polygon_a_latlon(coords: list) -> list[list[list[float]]]:
     return rings_latlon
 
 
-def _construir_html_mapa_con_controles(
+def _df_a_compact_list(df: pd.DataFrame) -> list[list]:
+    """Convierte df a lista compacta [lat, lon, sector, cliente, predio_viv] para Canvas."""
+    if df.empty:
+        return []
+    lats = np.round(df["lat"].to_numpy(dtype=np.float64), 6)
+    lons = np.round(df["lon"].to_numpy(dtype=np.float64), 6)
+    sectores = df["sector"].astype(str).tolist()
+    clientes = df["cliente"].astype(str).tolist()
+    predios = df["predio_viv"].astype(str).tolist()
+    return [
+        [float(la), float(lo), se, cl, pr]
+        for la, lo, se, cl, pr in zip(lats, lons, sectores, clientes, predios)
+    ]
+
+
+def _construir_html_mapa_canvas(
     df_con_sector: pd.DataFrame,
     df_sin_sector: pd.DataFrame,
     poligonos_visibles: list[dict],
     lat_centro: float,
     lon_centro: float,
     zoom_nivel: int,
-    max_puntos_render: int = 45_000,
 ) -> str:
     m = folium.Map(
         location=[lat_centro, lon_centro],
         zoom_start=zoom_nivel,
         tiles=None,
+        prefer_canvas=True,
         control_scale=True,
     )
 
@@ -544,42 +666,11 @@ def _construir_html_mapa_con_controles(
         ).add_to(fg_sectores)
     fg_sectores.add_to(m)
 
-    fg_con = folium.FeatureGroup(name="Usuarios con sector", show=True)
-    if not df_con_sector.empty:
-        sub_con = df_con_sector.head(max_puntos_render)
-        for row in sub_con.itertuples(index=False):
-            folium.CircleMarker(
-                location=[float(row.lat), float(row.lon)],
-                radius=4,
-                color="#065f46",
-                weight=1,
-                fill=True,
-                fill_color="#10b981",
-                fill_opacity=0.85,
-                tooltip=f"sector: {row.sector} | cliente: {row.cliente} | predio_viv: {row.predio_viv}",
-            ).add_to(fg_con)
-    fg_con.add_to(m)
-
-    fg_sin = folium.FeatureGroup(name="Usuarios sin sector", show=True)
-    if not df_sin_sector.empty:
-        sub_sin = df_sin_sector.head(max_puntos_render)
-        for row in sub_sin.itertuples(index=False):
-            folium.CircleMarker(
-                location=[float(row.lat), float(row.lon)],
-                radius=5,
-                color="#ffffff",
-                weight=1.2,
-                fill=True,
-                fill_color="#e11d48",
-                fill_opacity=0.95,
-                tooltip=f"sector: {row.sector} | cliente: {row.cliente} | predio_viv: {row.predio_viv}",
-            ).add_to(fg_sin)
-    fg_sin.add_to(m)
+    pts_con_json = json.dumps(_df_a_compact_list(df_con_sector), ensure_ascii=False)
+    pts_sin_json = json.dumps(_df_a_compact_list(df_sin_sector), ensure_ascii=False)
 
     map_var = m.get_name()
     fg_sec_var = fg_sectores.get_name()
-    fg_con_var = fg_con.get_name()
-    fg_sin_var = fg_sin.get_name()
     t_osm_var = tile_osm.get_name()
     t_dark_var = tile_dark.get_name()
     t_sat_var = tile_sat.get_name()
@@ -599,7 +690,7 @@ def _construir_html_mapa_con_controles(
         font-family: 'Segoe UI', sans-serif;
         font-size: 12px;
         color: #1e293b;
-        min-width: 205px;
+        min-width: 215px;
     ">
         <div style="font-weight: 700; margin-bottom: 4px; color: #0f172a;">Mapa Base</div>
         <label style="display:block; margin-bottom:2px; cursor:pointer;">
@@ -617,50 +708,122 @@ def _construir_html_mapa_con_controles(
 
         <div style="font-weight: 700; margin-bottom: 4px; border-top: 1px solid #e2e8f0; padding-top: 5px; color: #0f172a;">Capas</div>
         <label style="display:block; margin-bottom:2px; cursor:pointer;">
-            <input type="checkbox" checked onchange="miaaToggleLayer('sec', this.checked)"> Polígonos Sectores (sectores_hidr)
+            <input type="checkbox" checked onchange="miaaToggleSec(this.checked)"> Polígonos Sectores (sectores_hidr)
         </label>
         <label style="display:block; margin-bottom:2px; cursor:pointer;">
-            <input type="checkbox" checked onchange="miaaToggleLayer('con', this.checked)"> Usuarios con sector
+            <input type="checkbox" checked onchange="miaaTogglePts('con', this.checked)"> Usuarios con sector ({len(df_con_sector):,})
         </label>
         <label style="display:block; margin-bottom:2px; cursor:pointer;">
-            <input type="checkbox" checked onchange="miaaToggleLayer('sin', this.checked)"> Usuarios sin sector
+            <input type="checkbox" checked onchange="miaaTogglePts('sin', this.checked)"> Usuarios sin sector ({len(df_sin_sector):,})
         </label>
     </div>
 
-    <script>
-    function miaaSwitchBase(mode) {{
-        var mapObj = {map_var};
-        var bases = {{
-            "osm": {t_osm_var},
-            "dark": {t_dark_var},
-            "sat": {t_sat_var},
-            "light": {t_light_var}
-        }};
-        Object.keys(bases).forEach(function(k) {{
-            if (mapObj.hasLayer(bases[k])) {{
-                mapObj.removeLayer(bases[k]);
-            }}
-        }});
-        if (bases[mode] && !mapObj.hasLayer(bases[mode])) {{
-            bases[mode].addTo(mapObj);
-        }}
-    }}
+    <canvas id="miaa-pts-canvas" style="
+        position: fixed;
+        top: 0;
+        left: 0;
+        width: 100%;
+        height: 100%;
+        pointer-events: none;
+        z-index: 450;
+    "></canvas>
 
-    function miaaToggleLayer(layerKey, visible) {{
+    <script>
+    (function() {{
         var mapObj = {map_var};
-        var groups = {{
-            "sec": {fg_sec_var},
-            "con": {fg_con_var},
-            "sin": {fg_sin_var}
-        }};
-        var grp = groups[layerKey];
-        if (!grp) return;
-        if (visible) {{
-            if (!mapObj.hasLayer(grp)) mapObj.addLayer(grp);
-        }} else {{
-            if (mapObj.hasLayer(grp)) mapObj.removeLayer(grp);
+        var ptsCon = {pts_con_json};
+        var ptsSin = {pts_sin_json};
+        var showCon = true;
+        var showSin = true;
+        var canvas = document.getElementById("miaa-pts-canvas");
+        var ctx = canvas.getContext("2d");
+
+        function resizeAndRedraw() {{
+            var rect = canvas.getBoundingClientRect();
+            var dpr = window.devicePixelRatio || 1;
+            canvas.width = Math.max(1, Math.floor(rect.width * dpr));
+            canvas.height = Math.max(1, Math.floor(rect.height * dpr));
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            drawPoints();
         }}
-    }}
+
+        function drawGroup(arr, fillColor, strokeColor, radius) {{
+            if (!arr || arr.length === 0) return;
+            var bounds = mapObj.getBounds();
+            var pad = 0.02;
+            var minLat = bounds.getSouth() - pad;
+            var maxLat = bounds.getNorth() + pad;
+            var minLng = bounds.getWest() - pad;
+            var maxLng = bounds.getEast() + pad;
+
+            ctx.fillStyle = fillColor;
+            ctx.strokeStyle = strokeColor;
+            ctx.lineWidth = 0.8;
+
+            for (var i = 0; i < arr.length; i++) {{
+                var p = arr[i];
+                var lat = p[0], lng = p[1];
+                if (lat < minLat || lat > maxLat || lng < minLng || lng > maxLng) continue;
+                var pt = mapObj.latLngToContainerPoint([lat, lng]);
+                ctx.beginPath();
+                ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
+                ctx.fill();
+                if (strokeColor) ctx.stroke();
+            }}
+        }}
+
+        function drawPoints() {{
+            var rect = canvas.getBoundingClientRect();
+            ctx.clearRect(0, 0, rect.width, rect.height);
+            var z = mapObj.getZoom();
+            var rCon = z >= 15 ? 4.2 : (z >= 13 ? 3.0 : 2.0);
+            var rSin = z >= 15 ? 5.2 : (z >= 13 ? 4.0 : 3.0);
+
+            if (showCon) {{
+                drawGroup(ptsCon, "rgba(16, 185, 129, 0.85)", "rgba(6, 95, 70, 0.7)", rCon);
+            }}
+            if (showSin) {{
+                drawGroup(ptsSin, "rgba(225, 29, 72, 0.95)", "rgba(255, 255, 255, 0.9)", rSin);
+            }}
+        }}
+
+        mapObj.on("moveend zoomend viewreset resize", drawPoints);
+        window.addEventListener("resize", resizeAndRedraw);
+        setTimeout(resizeAndRedraw, 120);
+
+        window.miaaSwitchBase = function(mode) {{
+            var bases = {{
+                "osm": {t_osm_var},
+                "dark": {t_dark_var},
+                "sat": {t_sat_var},
+                "light": {t_light_var}
+            }};
+            Object.keys(bases).forEach(function(k) {{
+                if (mapObj.hasLayer(bases[k])) {{
+                    mapObj.removeLayer(bases[k]);
+                }}
+            }});
+            if (bases[mode] && !mapObj.hasLayer(bases[mode])) {{
+                bases[mode].addTo(mapObj);
+            }}
+        }};
+
+        window.miaaToggleSec = function(visible) {{
+            var grp = {fg_sec_var};
+            if (!grp) return;
+            if (visible) {{
+                if (!mapObj.hasLayer(grp)) mapObj.addLayer(grp);
+            }} else {{
+                if (mapObj.hasLayer(grp)) mapObj.removeLayer(grp);
+            }}
+        }};
+
+        window.miaaTogglePts = function(layerKey, visible) {{
+            if (layerKey === "con") showCon = visible;
+            if (layerKey === "sin") showSin = visible;
+            drawPoints();
+        }};
+    }})();
     </script>
     """
     m.get_root().html.add_child(folium.Element(panel_html))
@@ -673,7 +836,7 @@ def render_visor_interactivo(
     sectores_data: list[dict],
     total_bd: int,
 ):
-    c_busqueda, c_sector, c_max_pts = st.columns([3, 3, 2])
+    c_busqueda, c_sector = st.columns([4, 3])
 
     with c_busqueda:
         busqueda = st.text_input(
@@ -692,15 +855,6 @@ def render_visor_interactivo(
             "Filtrar por sector",
             options=["Todos los sectores"] + sectores_disponibles,
             index=0,
-            label_visibility="collapsed",
-        )
-
-    with c_max_pts:
-        max_pts_mapa = st.selectbox(
-            "Máx. marcadores en mapa",
-            options=[25_000, 50_000, 100_000],
-            index=1,
-            format_func=lambda v: f"Hasta {v:,} puntos",
             label_visibility="collapsed",
         )
 
@@ -727,11 +881,12 @@ def render_visor_interactivo(
     df_sin_sector = df_filtrado[df_filtrado["sector"] == "Sin sector"]
     sin_sector_global = int((df_base["sector"] == "Sin sector").sum()) if not df_base.empty else 0
 
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total en BD (usuarios_miaa)", f"{total_bd:,}")
-    m2.metric("Total cargados", f"{len(df_base):,}")
-    m3.metric("Polígonos de sector", f"{len(poligonos_visibles):,}")
-    m4.metric("Sin sector", f"{sin_sector_global:,}")
+    _render_kpi_cards(
+        total_bd=total_bd,
+        total_cargados=len(df_base),
+        poligonos_visibles=len(poligonos_visibles),
+        sin_sector_count=sin_sector_global,
+    )
 
     if not df_filtrado.empty:
         lat_centro = float(df_filtrado["lat"].mean())
@@ -742,14 +897,13 @@ def render_visor_interactivo(
         lon_centro = -102.2916
         zoom_nivel = 12
 
-    html_mapa = _construir_html_mapa_con_controles(
+    html_mapa = _construir_html_mapa_canvas(
         df_con_sector=df_con_sector,
         df_sin_sector=df_sin_sector,
         poligonos_visibles=poligonos_visibles,
         lat_centro=lat_centro,
         lon_centro=lon_centro,
         zoom_nivel=zoom_nivel,
-        max_puntos_render=int(max_pts_mapa),
     )
 
     components.html(html_mapa, height=700, scrolling=False)
