@@ -365,9 +365,9 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
 
 def _preparar_records_coloreados(df: pd.DataFrame) -> list[dict]:
     """Pinta de rojo [255, 50, 50, 220] los puntos 'Sin sector' y de verde [0, 255, 136, 185] los asignados."""
-    es_sin_sector = df["sector"] == "Sin sector"
+    es_sin_sector = (df["sector"] == "Sin sector").to_numpy(dtype=bool)[:, None]
     colores = np.where(
-        es_sin_sector[:, None],
+        es_sin_sector,
         np.array([[255, 50, 50, 220]], dtype=np.int32),
         np.array([[0, 255, 136, 185]], dtype=np.int32),
     )
