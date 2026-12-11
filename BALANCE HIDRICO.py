@@ -363,8 +363,17 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
     return total_actualizados
 
 
-def _df_a_records_ligeros(df: pd.DataFrame) -> list[dict]:
-    return df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
+def _preparar_records_coloreados(df: pd.DataFrame) -> list[dict]:
+    """Pinta de rojo [255, 50, 50, 220] los puntos 'Sin sector' y de verde [0, 255, 136, 185] los asignados."""
+    es_sin_sector = df["sector"] == "Sin sector"
+    colores = np.where(
+        es_sin_sector[:, None],
+        np.array([[255, 50, 50, 220]], dtype=np.int32),
+        np.array([[0, 255, 136, 185]], dtype=np.int32),
+    )
+    out = df[["cliente", "predio_viv", "sector", "lon", "lat"]].copy()
+    out["color_rgba"] = colores.tolist()
+    return out.to_dict(orient="records")
 
 
 @st.fragment
@@ -373,7 +382,7 @@ def render_visor_interactivo(
     sectores_data: list[dict],
     total_bd: int,
 ):
-    c_filtro, c_slider, c_capas = st.columns([3, 2, 2])
+    c_filtro, c_slider, c_capas, c_sin_sec = st.columns([3, 2, 2, 2])
 
     with c_filtro:
         busqueda = st.text_input(
@@ -394,6 +403,9 @@ def render_visor_interactivo(
     with c_capas:
         mostrar_sectores = st.checkbox("Mostrar sectores_hidr", value=True)
 
+    with c_sin_sec:
+        solo_sin_sector = st.checkbox('Solo "Sin sector"', value=False)
+
     sectores_disponibles = sorted(
         {_limpiar_sector(item["sector"]) for item in sectores_data}
         | {_limpiar_sector(x) for x in df_base["sector"].dropna().unique().tolist()}
@@ -404,7 +416,10 @@ def render_visor_interactivo(
         index=0,
     )
 
-    if sector_seleccionado != "Todos los sectores":
+    if solo_sin_sector:
+        poligonos_visibles = sectores_data if mostrar_sectores else []
+        df_sect = df_base[df_base["sector"] == "Sin sector"]
+    elif sector_seleccionado != "Todos los sectores":
         poligonos_visibles = [
             item for item in sectores_data if item["sector"] == sector_seleccionado
         ]
@@ -423,11 +438,11 @@ def render_visor_interactivo(
     else:
         df_view = df_sect[["cliente", "predio_viv", "sector", "lon", "lat"]]
 
-    sin_sector_count = int((df_view["sector"] == "Sin sector").sum()) if not df_view.empty else 0
+    sin_sector_count = int((df_base["sector"] == "Sin sector").sum()) if not df_base.empty else 0
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Total en BD (usuarios_miaa)", f"{total_bd:,}")
-    m2.metric("Total cargados", f"{len(df_base):,}")
+    m2.metric("Puntos en mapa", f"{len(df_view):,}")
     m3.metric("Polígonos de sector", f"{len(poligonos_visibles):,}")
     m4.metric("Sin sector", f"{sin_sector_count:,}")
 
@@ -438,7 +453,7 @@ def render_visor_interactivo(
     if not df_view.empty:
         lat_centro = float(df_view["lat"].mean())
         lon_centro = float(df_view["lon"].mean())
-        zoom_nivel = 15.0 if busqueda else 11.5
+        zoom_nivel = 15.0 if busqueda else (12.5 if solo_sin_sector else 11.5)
     else:
         lat_centro = 21.8853
         lon_centro = -102.2916
@@ -473,9 +488,9 @@ def render_visor_interactivo(
     if not df_view.empty:
         capa_usuarios = pdk.Layer(
             "ScatterplotLayer",
-            data=_df_a_records_ligeros(df_view),
+            data=_preparar_records_coloreados(df_view),
             get_position=["lon", "lat"],
-            get_fill_color=[0, 255, 136, 185],
+            get_fill_color="color_rgba",
             get_line_color=[255, 255, 255, 220],
             get_radius=radio_punto,
             radius_min_pixels=2,
@@ -510,6 +525,19 @@ def render_visor_interactivo(
     )
 
     st.pydeck_chart(deck, use_container_width=True, height=700)
+
+    df_sin_sec = df_base[df_base["sector"] == "Sin sector"][["cliente", "predio_viv", "sector", "lon", "lat"]]
+    with st.expander(f'Ver clientes "Sin sector" ({len(df_sin_sec):,})'):
+        if df_sin_sec.empty:
+            st.info('No hay registros marcados como "Sin sector".')
+        else:
+            st.dataframe(df_sin_sec, use_container_width=True, height=280)
+            st.download_button(
+                label="Descargar CSV Sin sector",
+                data=df_sin_sec.to_csv(index=False).encode("utf-8"),
+                file_name="clientes_sin_sector.csv",
+                mime="text/csv",
+            )
 
 
 st.title("Mapa de Usuarios y Sectores — MIAA")
