@@ -43,7 +43,6 @@ def _limpiar_nombre_sector(val: object) -> str:
     s = str(val).strip()
     if not s or s.lower() in {"none", "null", "nan", "sin sector"}:
         return "Sin sector"
-    # Descarta tuplas/WKB/filas concatenadas o textos demasiado largos
     if s.startswith("(") or s.count(",") >= 3 or len(s) > 60:
         return "Sin sector"
     return s
@@ -64,7 +63,7 @@ def get_engine():
     )
 
 
-def sincronizar_sector_hidr_en_postgres(batch_size: int = 50_000) -> int:
+def sincronizar_sector_hidr_en_postgres(batch_size: int = 50_000, recalcular_todo: bool = True) -> int:
     """Cruza espacialmente usuarios_miaa.geom con sectores_hidr.geom y guarda el sector en sector_hidr."""
     engine = get_engine()
 
@@ -87,29 +86,30 @@ def sincronizar_sector_hidr_en_postgres(batch_size: int = 50_000) -> int:
         """
     )
 
-    reset_sql = text(
-        """
-        UPDATE "Usuarios"."usuarios_miaa"
-        SET "sector_hidr" = NULL
-        WHERE geom IS NOT NULL
-          AND cliente IS NOT NULL;
-        """
-    )
+    with engine.begin() as conn:
+        conn.execute(prep_sql)
+        if recalcular_todo:
+            conn.execute(
+                text(
+                    """
+                    UPDATE "Usuarios"."usuarios_miaa"
+                    SET "sector_hidr" = NULL
+                    WHERE geom IS NOT NULL;
+                    """
+                )
+            )
 
-    # Spatial join normalizando SRID=0 -> 32613, forzando 2D, validando polígonos y transformando a 4326
     batch_sql = text(
         """
-        WITH sectores_norm AS (
+        WITH sectores_prep AS MATERIALIZED (
             SELECT
                 BTRIM(sector::text) AS nombre_sector,
                 ST_Transform(
-                    ST_MakeValid(
-                        ST_Force2D(
-                            CASE
-                                WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
-                                ELSE geom
-                            END
-                        )
+                    ST_Force2D(
+                        CASE
+                            WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
+                            ELSE geom
+                        END
                     ),
                     4326
                 ) AS geom_4326
@@ -118,9 +118,9 @@ def sincronizar_sector_hidr_en_postgres(batch_size: int = 50_000) -> int:
               AND sector IS NOT NULL
               AND BTRIM(sector::text) <> ''
         ),
-        lote_clientes AS (
-            SELECT DISTINCT ON (cliente)
-                cliente,
+        lote_usuarios AS (
+            SELECT
+                ctid,
                 ST_Transform(
                     ST_Force2D(
                         CASE
@@ -132,36 +132,29 @@ def sincronizar_sector_hidr_en_postgres(batch_size: int = 50_000) -> int:
                 ) AS geom_4326
             FROM "Usuarios"."usuarios_miaa"
             WHERE geom IS NOT NULL
-              AND cliente IS NOT NULL
               AND "sector_hidr" IS NULL
-            ORDER BY cliente
             LIMIT :batch_size
         ),
         asignacion AS (
             SELECT
-                lc.cliente,
+                lu.ctid,
                 COALESCE(sub.nombre_sector, 'Sin sector') AS nombre_sector
-            FROM lote_clientes AS lc
+            FROM lote_usuarios AS lu
             LEFT JOIN LATERAL (
-                SELECT sn.nombre_sector
-                FROM sectores_norm AS sn
-                WHERE sn.geom_4326 IS NOT NULL
-                  AND lc.geom_4326 IS NOT NULL
-                  AND ST_Covers(sn.geom_4326, lc.geom_4326)
+                SELECT sp.nombre_sector
+                FROM sectores_prep AS sp
+                WHERE sp.geom_4326 IS NOT NULL
+                  AND lu.geom_4326 IS NOT NULL
+                  AND ST_Intersects(sp.geom_4326, lu.geom_4326)
                 LIMIT 1
             ) AS sub ON TRUE
         )
         UPDATE "Usuarios"."usuarios_miaa" AS u
         SET "sector_hidr" = a.nombre_sector
         FROM asignacion AS a
-        WHERE u.cliente = a.cliente
-          AND u.geom IS NOT NULL;
+        WHERE u.ctid = a.ctid;
         """
     )
-
-    with engine.begin() as conn:
-        conn.execute(prep_sql)
-        conn.execute(reset_sql)
 
     total_actualizados = 0
     while True:
@@ -281,13 +274,11 @@ def cargar_sectores_rapido(forzar_bd: bool = False) -> list[dict]:
             BTRIM(sector::text) AS sector,
             ST_AsGeoJSON(
                 ST_Transform(
-                    ST_MakeValid(
-                        ST_Force2D(
-                            CASE
-                                WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
-                                ELSE geom
-                            END
-                        )
+                    ST_Force2D(
+                        CASE
+                            WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
+                            ELSE geom
+                        END
                     ),
                     4326
                 ),
@@ -344,7 +335,7 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     with c_filtro:
         busqueda = st.text_input(
             "Buscar por cliente o predio_viv",
-            placeholder="Ej. 529087 o 527020-0...",
+            placeholder="Ej. 835971 o 795005-6...",
             label_visibility="collapsed",
         ).strip()
 
@@ -509,7 +500,7 @@ with st.sidebar:
 
     if st.button("🔄 Sincronizar desde PostgreSQL"):
         with st.spinner("Ejecutando spatial join y actualizando sector_hidr..."):
-            actualizados = sincronizar_sector_hidr_en_postgres(batch_size=50_000)
+            actualizados = sincronizar_sector_hidr_en_postgres(batch_size=50_000, recalcular_todo=True)
         st.session_state.forzar_bd = True
         st.cache_data.clear()
         st.toast(f"Actualizados {actualizados:,} registros en sector_hidr")
