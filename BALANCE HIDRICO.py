@@ -65,6 +65,10 @@ def get_engine():
     )
 
 
+def _ruta_cache_total_bd() -> Path:
+    return CACHE_DIR / "total_usuarios_bd.pkl.gz"
+
+
 def _ruta_cache_usuarios(limite: int | None) -> Path:
     sufijo = f"limit_{limite}" if limite else "all"
     return CACHE_DIR / f"usuarios_mapa_{sufijo}.pkl.gz"
@@ -72,6 +76,35 @@ def _ruta_cache_usuarios(limite: int | None) -> Path:
 
 def _ruta_cache_sectores() -> Path:
     return CACHE_DIR / "sectores_mapa_4326.pkl.gz"
+
+
+@st.cache_data(ttl=86400, persist="disk", show_spinner=False)
+def obtener_total_usuarios_bd(forzar_bd: bool = False) -> int:
+    cache_file = _ruta_cache_total_bd()
+
+    if cache_file.exists() and not forzar_bd:
+        try:
+            with gzip.open(cache_file, "rb") as f:
+                total_cached = pickle.load(f)
+            if isinstance(total_cached, (int, np.integer)):
+                return int(total_cached)
+        except Exception:
+            pass
+
+    engine = get_engine()
+    with engine.connect() as conn:
+        total = conn.execute(
+            text('SELECT COUNT(*) FROM "Usuarios"."usuarios_miaa";')
+        ).scalar()
+
+    total_int = int(total or 0)
+    try:
+        with gzip.open(cache_file, "wb", compresslevel=3) as f:
+            pickle.dump(total_int, f, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        pass
+
+    return total_int
 
 
 @st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando sectores hidráulicos...")
@@ -335,7 +368,11 @@ def _df_a_records_ligeros(df: pd.DataFrame) -> list[dict]:
 
 
 @st.fragment
-def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
+def render_visor_interactivo(
+    df_base: pd.DataFrame,
+    sectores_data: list[dict],
+    total_bd: int,
+):
     c_filtro, c_slider, c_capas = st.columns([3, 2, 2])
 
     with c_filtro:
@@ -389,7 +426,7 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     sin_sector_count = int((df_view["sector"] == "Sin sector").sum()) if not df_view.empty else 0
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Puntos en mapa", f"{len(df_view):,}")
+    m1.metric("Total en BD (usuarios_miaa)", f"{total_bd:,}")
     m2.metric("Total cargados", f"{len(df_base):,}")
     m3.metric("Polígonos de sector", f"{len(poligonos_visibles):,}")
     m4.metric("Sin sector", f"{sin_sector_count:,}")
@@ -501,6 +538,7 @@ with st.sidebar:
     btn_sincronizar = st.button("💾 Sincronizar sector_hidr en PostgreSQL")
     btn_recargar = st.button("🔄 Recargar desde PostgreSQL")
 
+total_bd = obtener_total_usuarios_bd(forzar_bd=st.session_state.forzar_bd)
 sectores_data = cargar_sectores(forzar_bd=st.session_state.forzar_bd)
 df_usuarios = cargar_usuarios(
     limite=limites[opcion_carga],
@@ -521,4 +559,4 @@ if btn_recargar:
     st.cache_data.clear()
     st.rerun()
 
-render_visor_interactivo(df_usuarios, sectores_data)
+render_visor_interactivo(df_usuarios, sectores_data, total_bd)
