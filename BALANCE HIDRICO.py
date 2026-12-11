@@ -105,15 +105,16 @@ st.markdown(
         color: #0077b6;
         line-height: 1.15;
     }
-    .map-frame {
-        border: 2px solid #0077b6;
-        border-radius: 10px;
-        padding: 4px;
-        background-color: #ffffff;
-        box-shadow: 0 3px 10px rgba(0, 119, 182, 0.12);
+    div[data-testid="stDeckGlJsonChart"] {
+        border: 2px solid #0077b6 !important;
+        border-radius: 10px !important;
+        padding: 4px !important;
+        background-color: #ffffff !important;
+        box-shadow: 0 3px 10px rgba(0, 119, 182, 0.12) !important;
+        overflow: hidden !important;
     }
-    .map-frame div[data-testid="stDeckGlJsonChart"] > div,
-    .map-frame iframe {
+    div[data-testid="stDeckGlJsonChart"] > div,
+    div[data-testid="stDeckGlJsonChart"] iframe {
         border-radius: 7px !important;
     }
     .console-header {
@@ -572,7 +573,10 @@ def sincronizar_sector_hidr_en_tabla(
         "BD",
     )
     if consola_slot is not None:
-        consola_slot.markdown(_construir_html_consola(st.session_state.consola_logs), unsafe_allow_html=True)
+        consola_slot.markdown(
+            _construir_html_consola(st.session_state.consola_logs),
+            unsafe_allow_html=True,
+        )
 
     total_actualizados = 0
     with engine.begin() as conn:
@@ -618,16 +622,19 @@ def sincronizar_sector_hidr_en_tabla(
         "OK",
     )
     if consola_slot is not None:
-        consola_slot.markdown(_construir_html_consola(st.session_state.consola_logs), unsafe_allow_html=True)
+        consola_slot.markdown(
+            _construir_html_consola(st.session_state.consola_logs),
+            unsafe_allow_html=True,
+        )
 
     return total_actualizados
 
 
 # ==============================================================================
-# SECCIÓN 7: Tarjetas KPI, mapa Pydeck con contorno y consola a la derecha
-# Sirve para mostrar los indicadores visuales, filtrar por sector, dibujar el
-# mapa Pydeck con contorno, sectores sin color visible y puntos de tamaño 3
-# junto a la consola de registros a la derecha, y exportar clientes sin sector.
+# SECCIÓN 7: Tarjetas KPI, mapa Pydeck seleccionable y consola a la derecha
+# Sirve para mostrar indicadores, permitir seleccionar puntos en el mapa sin
+# que el polígono intercepte el puntero, mostrar detalle del punto elegido y
+# mantener la consola de registros a la derecha.
 # ==============================================================================
 def _render_kpi_cards(
     total_bd: int,
@@ -693,56 +700,39 @@ def _render_kpi_cards(
     st.markdown(html_kpis, unsafe_allow_html=True)
 
 
-def _render_consola_derecha():
-    _init_consola()
-    logs = st.session_state.consola_logs
-
-    st.markdown(
-        '<div class="console-header">'
-        '<span>🖥 CONSOLA DE REGISTROS</span>'
-        f'<span style="color:#00d4ff;">{len(logs)} eventos</span>'
-        "</div>",
-        unsafe_allow_html=True,
-    )
-
-    lineas_html = []
-    for item in reversed(logs):
-        nivel = item.get("nivel", "INFO")
-        if nivel == "OK":
-            tag_cls = "log-tag-ok"
-        elif nivel == "WARN":
-            tag_cls = "log-tag-warn"
-        elif nivel == "BD":
-            tag_cls = "log-tag-bd"
-        else:
-            tag_cls = "log-tag-info"
-
-        lineas_html.append(
-            f'<div class="log-line">'
-            f'<span class="log-time">[{item["hora"]}]</span> '
-            f'<span class="{tag_cls}">[{nivel}]</span> '
-            f'<span>{item["mensaje"]}</span>'
-            f"</div>"
-        )
-
-    st.markdown(
-        f'<div class="console-box">{"".join(lineas_html)}</div>',
-        unsafe_allow_html=True,
-    )
-
-    if st.button("🧹 Limpiar consola", use_container_width=True, key="btn_limpiar_consola"):
-        ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
-        st.session_state.consola_logs = [
-            {"hora": ahora, "nivel": "INFO", "mensaje": "Consola limpiada."}
-        ]
-        st.rerun()
-
-
 def _df_a_records_ligeros(df: pd.DataFrame, conteo_por_sector: dict[str, int]) -> list[dict]:
     records = df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
     for r in records:
         r["usuarios_sector"] = f"{int(conteo_por_sector.get(r['sector'], 0)):,}"
     return records
+
+
+def _extraer_punto_seleccionado(
+    event_state,
+    records_con: list[dict],
+    records_sin: list[dict],
+) -> dict | None:
+    if not event_state or not getattr(event_state, "selection", None):
+        return None
+    indices_por_capa = event_state.selection.indices or {}
+    # capa 0 = sectores (no pickable), capa 1 = con sector, capa 2 = sin sector
+    if "capa_con_sector" in indices_por_capa and indices_por_capa["capa_con_sector"]:
+        idx = indices_por_capa["capa_con_sector"][0]
+        if 0 <= idx < len(records_con):
+            return records_con[idx]
+    if "capa_sin_sector" in indices_por_capa and indices_por_capa["capa_sin_sector"]:
+        idx = indices_por_capa["capa_sin_sector"][0]
+        if 0 <= idx < len(records_sin):
+            return records_sin[idx]
+    for nombre_capa, idxs in indices_por_capa.items():
+        if not idxs:
+            continue
+        idx = idxs[0]
+        if "sin" in nombre_capa and 0 <= idx < len(records_sin):
+            return records_sin[idx]
+        if 0 <= idx < len(records_con):
+            return records_con[idx]
+    return None
 
 
 @st.fragment
@@ -807,6 +797,10 @@ def render_visor_interactivo(
 
     col_mapa, col_consola = st.columns([2.4, 1], gap="medium")
 
+    records_con = _df_a_records_ligeros(df_con_sector, conteo_por_sector) if not df_con_sector.empty else []
+    records_sin = _df_a_records_ligeros(df_sin_sector, conteo_por_sector) if not df_sin_sector.empty else []
+    punto_elegido = None
+
     with col_mapa:
         if puntos_visibles_total == 0 and not poligonos_con_info:
             st.warning("No hay capas o registros visibles con los filtros actuales.")
@@ -833,9 +827,11 @@ def render_visor_interactivo(
 
             layers = []
 
+            # pickable=False para que los polígonos no bloqueen el clic ni hover sobre los puntos
             if poligonos_con_info:
                 capa_sectores = pdk.Layer(
                     "PolygonLayer",
+                    id="capa_sectores",
                     data=poligonos_con_info,
                     get_polygon="polygon",
                     get_fill_color=[0, 0, 0, 0],
@@ -844,38 +840,39 @@ def render_visor_interactivo(
                     stroked=True,
                     filled=True,
                     extruded=False,
-                    pickable=True,
-                    auto_highlight=True,
-                    highlight_color=[0, 119, 182, 25],
+                    pickable=False,
+                    auto_highlight=False,
                 )
                 layers.append(capa_sectores)
 
-            if not df_con_sector.empty:
+            if records_con:
                 capa_con_sector = pdk.Layer(
                     "ScatterplotLayer",
-                    data=_df_a_records_ligeros(df_con_sector, conteo_por_sector),
+                    id="capa_con_sector",
+                    data=records_con,
                     get_position=["lon", "lat"],
-                    get_fill_color=[0, 200, 100, 190],
+                    get_fill_color=[0, 200, 100, 210],
                     get_line_color=color_borde_punto,
-                    get_radius=3,
-                    radius_min_pixels=3,
-                    radius_max_pixels=3,
+                    get_radius=4,
+                    radius_min_pixels=4,
+                    radius_max_pixels=6,
                     pickable=True,
                     auto_highlight=True,
                     highlight_color=[255, 215, 0, 255],
                 )
                 layers.append(capa_con_sector)
 
-            if not df_sin_sector.empty:
+            if records_sin:
                 capa_sin_sector = pdk.Layer(
                     "ScatterplotLayer",
-                    data=_df_a_records_ligeros(df_sin_sector, conteo_por_sector),
+                    id="capa_sin_sector",
+                    data=records_sin,
                     get_position=["lon", "lat"],
-                    get_fill_color=[225, 29, 72, 230],
-                    get_line_color=[255, 255, 255, 230],
-                    get_radius=3,
-                    radius_min_pixels=3,
-                    radius_max_pixels=3,
+                    get_fill_color=[225, 29, 72, 235],
+                    get_line_color=[255, 255, 255, 235],
+                    get_radius=4,
+                    radius_min_pixels=4,
+                    radius_max_pixels=6,
                     pickable=True,
                     auto_highlight=True,
                     highlight_color=[255, 215, 0, 255],
@@ -885,8 +882,10 @@ def render_visor_interactivo(
             tooltip = {
                 "html": (
                     "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.45;'>"
-                    "<b style='color: #00d4ff;'>sector:</b> {sector}<br/>"
-                    "<b style='color: #38bdf8;'>usuarios_sector:</b> {usuarios_sector}"
+                    "<b style='color: #00d4ff;'>cliente:</b> {cliente}<br/>"
+                    "<b style='color: #38bdf8;'>predio_viv:</b> {predio_viv}<br/>"
+                    "<b style='color: #00ff88;'>sector:</b> {sector}<br/>"
+                    "<b style='color: #ffd700;'>usuarios_sector:</b> {usuarios_sector}"
                     "</div>"
                 ),
                 "style": {
@@ -904,9 +903,22 @@ def render_visor_interactivo(
                 tooltip=tooltip,
             )
 
-            st.markdown('<div class="map-frame">', unsafe_allow_html=True)
-            st.pydeck_chart(deck, use_container_width=True, height=700)
-            st.markdown("</div>", unsafe_allow_html=True)
+            evento_mapa = st.pydeck_chart(
+                deck,
+                use_container_width=True,
+                height=700,
+                on_select="rerun",
+                selection_mode="single-object",
+                key="mapa_usuarios_deck",
+            )
+            punto_elegido = _extraer_punto_seleccionado(
+                evento_mapa, records_con, records_sin
+            )
+            if punto_elegido:
+                log_consola(
+                    f"Punto seleccionado -> cliente: {punto_elegido.get('cliente')} | sector: {punto_elegido.get('sector')} | predio_viv: {punto_elegido.get('predio_viv')}",
+                    "OK",
+                )
 
     with col_consola:
         consola_slot = st.empty()
@@ -946,6 +958,14 @@ def render_visor_interactivo(
                 _construir_html_consola(st.session_state.consola_logs),
                 unsafe_allow_html=True,
             )
+
+    if punto_elegido:
+        st.info(
+            f"**Punto seleccionado:** Cliente `{punto_elegido.get('cliente')}` | "
+            f"Predio/Viv `{punto_elegido.get('predio_viv')}` | "
+            f"Sector `{punto_elegido.get('sector')}` | "
+            f"Coords `({punto_elegido.get('lon')}, {punto_elegido.get('lat')})`"
+        )
 
     df_sin_sec_tabla = df_base[df_base["sector"] == "Sin sector"][
         ["cliente", "predio_viv", "sector", "lon", "lat"]
