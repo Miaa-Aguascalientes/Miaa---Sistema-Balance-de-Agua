@@ -1,12 +1,15 @@
+import gzip
 import json
-import streamlit as st
-import pandas as pd
+import pickle
+from pathlib import Path
 import numpy as np
+import pandas as pd
 import pydeck as pdk
+import streamlit as st
 from sqlalchemy import create_engine, text
 
 st.set_page_config(
-    page_title="Mapa de Usuarios MIAA",
+    page_title="Mapa de Usuarios y Sectores — MIAA",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -30,6 +33,9 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+CACHE_DIR = Path(".cache_miaa")
+CACHE_DIR.mkdir(exist_ok=True)
+
 
 @st.cache_resource
 def get_engine():
@@ -46,51 +52,43 @@ def get_engine():
     )
 
 
-@st.cache_data(ttl=3600, show_spinner="Ejecutando cruce espacial de alta velocidad...")
-def cargar_usuarios_con_sector(limite: int | None = None) -> pd.DataFrame:
+def _ruta_cache_usuarios(limite: int | None) -> Path:
+    sufijo = f"limit_{limite}" if limite else "all"
+    return CACHE_DIR / f"usuarios_miaa_{sufijo}.pkl.gz"
+
+
+def _ruta_cache_sectores() -> Path:
+    return CACHE_DIR / "sectores_hidr.pkl.gz"
+
+
+@st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando usuarios en caché/BD...")
+def cargar_usuarios_rapido(limite: int | None = None, forzar_bd: bool = False) -> pd.DataFrame:
+    cache_file = _ruta_cache_usuarios(limite)
+
+    if cache_file.exists() and not forzar_bd:
+        try:
+            with gzip.open(cache_file, "rb") as f:
+                df_cached = pickle.load(f)
+            if isinstance(df_cached, pd.DataFrame) and not df_cached.empty:
+                return df_cached
+        except Exception:
+            pass
+
     engine = get_engine()
     limit_sql = f"LIMIT {int(limite)}" if limite else ""
 
-    # Cruce directo en geometría 2D nativa (sin ST_Transform dentro del JOIN)
-    # y transformación a EPSG:4326 únicamente para extraer lon/lat al final
+    # Lee directamente el sector guardado en la columna "usuarios_miaa" por cliente
     query = text(
         f"""
-        WITH sectores_limpios AS (
-            SELECT
-                NULLIF(TRIM(sector::text), '') AS sector,
-                ST_Force2D(geom) AS geom_2d
-            FROM "Sectorizacion"."sectores_hidr"
-            WHERE geom IS NOT NULL
-              AND NULLIF(TRIM(sector::text), '') IS NOT NULL
-        ),
-        usuarios_limpios AS (
-            SELECT
-                cliente::text AS cliente,
-                predio_viv::text AS predio_viv,
-                ST_Force2D(geom) AS geom_2d
-            FROM "Usuarios"."usuarios_miaa"
-            WHERE geom IS NOT NULL
-            {limit_sql}
-        ),
-        cruce AS (
-            SELECT
-                u.cliente,
-                u.predio_viv,
-                COALESCE(s.sector, 'Sin sector') AS sector,
-                ST_X(ST_Transform(u.geom_2d, 4326)) AS lon,
-                ST_Y(ST_Transform(u.geom_2d, 4326)) AS lat
-            FROM usuarios_limpios u
-            LEFT JOIN LATERAL (
-                SELECT sec.sector
-                FROM sectores_limpios sec
-                WHERE ST_Intersects(sec.geom_2d, u.geom_2d)
-                LIMIT 1
-            ) s ON TRUE
-        )
-        SELECT cliente, predio_viv, sector, lon, lat
-        FROM cruce
-        WHERE lon BETWEEN -103.0 AND -101.5
-          AND lat BETWEEN 21.5 AND 22.5;
+        SELECT
+            cliente::text AS cliente,
+            predio_viv::text AS predio_viv,
+            COALESCE(NULLIF(TRIM("usuarios_miaa"::text), ''), 'Sin sector') AS sector,
+            ST_X(ST_Transform(ST_Force2D(geom), 4326)) AS lon,
+            ST_Y(ST_Transform(ST_Force2D(geom), 4326)) AS lat
+        FROM "Usuarios"."usuarios_miaa"
+        WHERE geom IS NOT NULL
+        {limit_sql};
         """
     )
 
@@ -100,30 +98,43 @@ def cargar_usuarios_con_sector(limite: int | None = None) -> pd.DataFrame:
             chunks.append(chunk)
 
     if not chunks:
-        return pd.DataFrame(
-            columns=["cliente", "predio_viv", "sector", "lon", "lat"]
-        )
+        return pd.DataFrame(columns=["cliente", "predio_viv", "sector", "lon", "lat"])
 
     df = pd.concat(chunks, ignore_index=True)
-    if df.empty:
-        return pd.DataFrame(
-            columns=["cliente", "predio_viv", "sector", "lon", "lat"]
-        )
-
     df["lon"] = pd.to_numeric(df["lon"], errors="coerce").astype(np.float32)
     df["lat"] = pd.to_numeric(df["lat"], errors="coerce").astype(np.float32)
-    df = df.dropna(subset=["lon", "lat"]).reset_index(drop=True)
+    df = df.dropna(subset=["lon", "lat"])
+    df = df[
+        df["lon"].between(-103.0, -101.5) & df["lat"].between(21.5, 22.5)
+    ].reset_index(drop=True)
 
     df["cliente"] = df["cliente"].fillna("Sin dato").str.strip()
     df["predio_viv"] = df["predio_viv"].fillna("S/D").str.strip()
     df["sector"] = df["sector"].fillna("Sin sector").str.strip()
+
+    try:
+        with gzip.open(cache_file, "wb", compresslevel=3) as f:
+            pickle.dump(df, f, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        pass
+
     return df
 
 
-@st.cache_data(ttl=3600, show_spinner="Cargando polígonos de sectores_hidr...")
-def cargar_sectores() -> list[dict]:
-    engine = get_engine()
+@st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando sectores hidráulicos...")
+def cargar_sectores_rapido(forzar_bd: bool = False) -> list[dict]:
+    cache_file = _ruta_cache_sectores()
 
+    if cache_file.exists() and not forzar_bd:
+        try:
+            with gzip.open(cache_file, "rb") as f:
+                data_cached = pickle.load(f)
+            if isinstance(data_cached, list):
+                return data_cached
+        except Exception:
+            pass
+
+    engine = get_engine()
     query = text(
         """
         SELECT
@@ -137,9 +148,6 @@ def cargar_sectores() -> list[dict]:
 
     with engine.connect() as conn:
         df_sec = pd.read_sql(query, conn)
-
-    if df_sec.empty:
-        return []
 
     features: list[dict] = []
     for row in df_sec.itertuples(index=False):
@@ -162,6 +170,12 @@ def cargar_sectores() -> list[dict]:
             for poly_coords in coords:
                 features.append({"sector": nombre_sector, "polygon": poly_coords})
 
+    try:
+        with gzip.open(cache_file, "wb", compresslevel=3) as f:
+            pickle.dump(features, f, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        pass
+
     return features
 
 
@@ -172,7 +186,7 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     with c_filtro:
         busqueda = st.text_input(
             "Buscar por cliente o predio_viv",
-            placeholder="Escribe cliente o predio_viv...",
+            placeholder="Ej. 570583 o 565196-0...",
             label_visibility="collapsed",
         ).strip()
 
@@ -234,7 +248,9 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     if not df_view.empty:
         lat_centro = float(df_view["lat"].mean())
         lon_centro = float(df_view["lon"].mean())
-        zoom_nivel = 15.0 if busqueda else (13.0 if sector_seleccionado != "Todos los sectores" else 11.5)
+        zoom_nivel = (
+            15.0 if busqueda else (13.0 if sector_seleccionado != "Todos los sectores" else 11.5)
+        )
     else:
         lat_centro = 21.8853
         lon_centro = -102.2916
@@ -310,8 +326,11 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
 
 st.title("Mapa de Usuarios y Sectores — MIAA")
 
+if "forzar_bd" not in st.session_state:
+    st.session_state.forzar_bd = False
+
 with st.sidebar:
-    st.header("Carga de datos")
+    st.header("Carga y caché")
     opcion_carga = st.radio(
         "Registros a consultar",
         options=[
@@ -328,10 +347,18 @@ with st.sidebar:
         "Muestra 50,000": 50_000,
     }
 
-    if st.button("Limpiar caché y recargar"):
+    if st.button("🔄 Sincronizar desde PostgreSQL"):
+        st.session_state.forzar_bd = True
         st.cache_data.clear()
         st.rerun()
 
-df_usuarios = cargar_usuarios_con_sector(limite=limites[opcion_carga])
-sectores_data = cargar_sectores()
+df_usuarios = cargar_usuarios_rapido(
+    limite=limites[opcion_carga],
+    forzar_bd=st.session_state.forzar_bd,
+)
+sectores_data = cargar_sectores_rapido(forzar_bd=st.session_state.forzar_bd)
+
+if st.session_state.forzar_bd:
+    st.session_state.forzar_bd = False
+
 render_visor_interactivo(df_usuarios, sectores_data)
