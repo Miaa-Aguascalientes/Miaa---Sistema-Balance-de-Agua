@@ -462,8 +462,8 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
 # ==============================================================================
 # SECCIÓN 7: Tarjetas KPI visuales, selector de capas y visor Pydeck sin color
 # Sirve para mostrar los indicadores visuales, controlar mapa base y capas con
-# botón de capas apiladas, dibujar sectores sin relleno de color y puntos en
-# Pydeck, y listar/exportar clientes sin sector.
+# botón de capas apiladas, dibujar sectores sin relleno de color y puntos de
+# tamaño 3 en Pydeck, y listar/exportar clientes sin sector.
 # ==============================================================================
 def _render_kpi_cards(
     total_bd: int,
@@ -539,7 +539,7 @@ def render_visor_interactivo(
     sectores_data: list[dict],
     total_bd: int,
 ):
-    c_filtro, c_slider, c_capas_btn = st.columns([4, 2, 1], vertical_alignment="center")
+    c_filtro, c_capas_btn = st.columns([6, 1], vertical_alignment="center")
 
     with c_filtro:
         busqueda = st.text_input(
@@ -547,15 +547,6 @@ def render_visor_interactivo(
             placeholder="Buscar cliente o predio_viv...",
             label_visibility="collapsed",
         ).strip()
-
-    with c_slider:
-        radio_punto = st.slider(
-            "Radio (m)",
-            min_value=2,
-            max_value=25,
-            value=5,
-            label_visibility="collapsed",
-        )
 
     with c_capas_btn:
         with st.popover("🗂️ Capas", use_container_width=True):
@@ -668,9 +659,9 @@ def render_visor_interactivo(
             get_position=["lon", "lat"],
             get_fill_color=[0, 200, 100, 190] if not es_mapa_negro else [0, 255, 136, 185],
             get_line_color=color_borde_punto,
-            get_radius=radio_punto,
-            radius_min_pixels=2,
-            radius_max_pixels=14,
+            get_radius=3,
+            radius_min_pixels=3,
+            radius_max_pixels=3,
             pickable=True,
             auto_highlight=True,
             highlight_color=[255, 215, 0, 255],
@@ -684,9 +675,9 @@ def render_visor_interactivo(
             get_position=["lon", "lat"],
             get_fill_color=[225, 29, 72, 230],
             get_line_color=[255, 255, 255, 230],
-            get_radius=radio_punto + 1,
+            get_radius=3,
             radius_min_pixels=3,
-            radius_max_pixels=16,
+            radius_max_pixels=3,
             pickable=True,
             auto_highlight=True,
             highlight_color=[255, 215, 0, 255],
