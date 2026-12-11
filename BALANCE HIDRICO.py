@@ -1,6 +1,7 @@
 import gzip
 import json
 import pickle
+import re
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -37,6 +38,18 @@ CACHE_DIR = Path(".cache_miaa")
 CACHE_DIR.mkdir(exist_ok=True)
 
 
+def _limpiar_nombre_sector(val: object) -> str:
+    if val is None:
+        return "Sin sector"
+    s = str(val).strip()
+    if not s or s.lower() in {"none", "null", "nan"}:
+        return "Sin sector"
+    # Evita que se cuelen tuplas, WKB o cadenas largas con comas/paréntesis
+    if s.startswith("(") or "," in s or len(s) > 40 or not re.match(r"^[A-Za-z0-9_\-ÁÉÍÓÚÜÑáéíóúüñ\s]+$", s):
+        return "Sin sector"
+    return s
+
+
 @st.cache_resource
 def get_engine():
     pg = st.secrets["postgres"]
@@ -50,6 +63,90 @@ def get_engine():
         pool_size=5,
         max_overflow=10,
     )
+
+
+def sincronizar_sector_hidr_en_postgres(batch_size: int = 50_000) -> int:
+    """Inserta en "Usuarios"."usuarios_miaa"."sector_hidr" el sector donde cae el geom del cliente."""
+    engine = get_engine()
+
+    prep_sql = text(
+        """
+        ALTER TABLE "Usuarios"."usuarios_miaa"
+        ADD COLUMN IF NOT EXISTS "sector_hidr" TEXT;
+
+        CREATE INDEX IF NOT EXISTS idx_usuarios_miaa_geom_gist
+            ON "Usuarios"."usuarios_miaa" USING GIST (geom);
+
+        CREATE INDEX IF NOT EXISTS idx_sectores_hidr_geom_gist
+            ON "Sectorizacion"."sectores_hidr" USING GIST (geom);
+
+        CREATE INDEX IF NOT EXISTS idx_usuarios_miaa_cliente
+            ON "Usuarios"."usuarios_miaa" (cliente);
+
+        ANALYZE "Usuarios"."usuarios_miaa";
+        ANALYZE "Sectorizacion"."sectores_hidr";
+        """
+    )
+
+    # Resetea temporalmente para recalcular sectores actualizados en cada sincronización
+    reset_sql = text(
+        """
+        UPDATE "Usuarios"."usuarios_miaa"
+        SET "sector_hidr" = NULL
+        WHERE geom IS NOT NULL
+          AND cliente IS NOT NULL;
+        """
+    )
+
+    batch_sql = text(
+        """
+        WITH lote_clientes AS (
+            SELECT DISTINCT ON (cliente)
+                cliente,
+                geom
+            FROM "Usuarios"."usuarios_miaa"
+            WHERE geom IS NOT NULL
+              AND cliente IS NOT NULL
+              AND "sector_hidr" IS NULL
+            ORDER BY cliente
+            LIMIT :batch_size
+        ),
+        asignacion AS (
+            SELECT
+                lc.cliente,
+                COALESCE(sub.nombre_sector, 'Sin sector') AS nombre_sector
+            FROM lote_clientes AS lc
+            LEFT JOIN LATERAL (
+                SELECT NULLIF(TRIM(s.sector::text), '') AS nombre_sector
+                FROM "Sectorizacion"."sectores_hidr" AS s
+                WHERE s.geom IS NOT NULL
+                  AND NULLIF(TRIM(s.sector::text), '') IS NOT NULL
+                  AND ST_Intersects(ST_Force2D(s.geom), ST_Force2D(lc.geom))
+                LIMIT 1
+            ) AS sub ON TRUE
+        )
+        UPDATE "Usuarios"."usuarios_miaa" AS u
+        SET "sector_hidr" = a.nombre_sector
+        FROM asignacion AS a
+        WHERE u.cliente = a.cliente
+          AND u.geom IS NOT NULL;
+        """
+    )
+
+    with engine.begin() as conn:
+        conn.execute(prep_sql)
+        conn.execute(reset_sql)
+
+    total_actualizados = 0
+    while True:
+        with engine.begin() as conn:
+            res = conn.execute(batch_sql, {"batch_size": batch_size})
+            filas = res.rowcount or 0
+        if filas == 0:
+            break
+        total_actualizados += filas
+
+    return total_actualizados
 
 
 def _ruta_cache_usuarios(limite: int | None) -> Path:
@@ -70,6 +167,7 @@ def cargar_usuarios_rapido(limite: int | None = None, forzar_bd: bool = False) -
             with gzip.open(cache_file, "rb") as f:
                 df_cached = pickle.load(f)
             if isinstance(df_cached, pd.DataFrame) and not df_cached.empty:
+                df_cached["sector"] = df_cached["sector"].map(_limpiar_nombre_sector)
                 return df_cached
         except Exception:
             pass
@@ -82,7 +180,7 @@ def cargar_usuarios_rapido(limite: int | None = None, forzar_bd: bool = False) -
         SELECT
             cliente::text AS cliente,
             predio_viv::text AS predio_viv,
-            COALESCE(NULLIF(TRIM("usuarios_miaa"::text), ''), 'Sin sector') AS sector,
+            COALESCE(NULLIF(TRIM("sector_hidr"::text), ''), 'Sin sector') AS sector,
             ROUND(ST_X(ST_Transform(ST_Force2D(geom), 4326))::numeric, 5) AS lon,
             ROUND(ST_Y(ST_Transform(ST_Force2D(geom), 4326))::numeric, 5) AS lat
         FROM "Usuarios"."usuarios_miaa"
@@ -109,7 +207,7 @@ def cargar_usuarios_rapido(limite: int | None = None, forzar_bd: bool = False) -
 
     df["cliente"] = df["cliente"].fillna("").str.strip()
     df["predio_viv"] = df["predio_viv"].fillna("").str.strip()
-    df["sector"] = df["sector"].fillna("Sin sector").str.strip()
+    df["sector"] = df["sector"].map(_limpiar_nombre_sector)
 
     try:
         with gzip.open(cache_file, "wb", compresslevel=3) as f:
@@ -150,8 +248,8 @@ def cargar_sectores_rapido(forzar_bd: bool = False) -> list[dict]:
 
     features: list[dict] = []
     for row in df_sec.itertuples(index=False):
-        nombre_sector = str(row.sector).strip()
-        if not nombre_sector or not row.geojson:
+        nombre_sector = _limpiar_nombre_sector(row.sector)
+        if nombre_sector == "Sin sector" or not row.geojson:
             continue
         try:
             geom_obj = json.loads(row.geojson)
@@ -179,7 +277,6 @@ def cargar_sectores_rapido(forzar_bd: bool = False) -> list[dict]:
 
 
 def _df_a_records_ligeros(df: pd.DataFrame) -> list[dict]:
-    # Evita columnas/tipos pesados al serializar hacia deck.gl
     return df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
 
 
@@ -206,8 +303,10 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     with c_capas:
         mostrar_sectores = st.checkbox("Mostrar sectores_hidr", value=True)
 
-    sectores_en_datos = sorted(df_base["sector"].dropna().unique().tolist())
-    sectores_en_capa = sorted({item["sector"] for item in sectores_data})
+    sectores_en_datos = sorted(
+        {_limpiar_nombre_sector(x) for x in df_base["sector"].dropna().unique().tolist()}
+    )
+    sectores_en_capa = sorted({_limpiar_nombre_sector(item["sector"]) for item in sectores_data})
     opciones_sector = ["Todos los sectores"] + sorted(
         set(sectores_en_datos) | set(sectores_en_capa)
     )
@@ -352,8 +451,11 @@ with st.sidebar:
     }
 
     if st.button("🔄 Sincronizar desde PostgreSQL"):
+        with st.spinner("Actualizando sector_hidr por cliente en PostgreSQL..."):
+            actualizados = sincronizar_sector_hidr_en_postgres(batch_size=50_000)
         st.session_state.forzar_bd = True
         st.cache_data.clear()
+        st.toast(f"Sincronizados {actualizados:,} registros en sector_hidr")
         st.rerun()
 
 df_usuarios = cargar_usuarios_rapido(
