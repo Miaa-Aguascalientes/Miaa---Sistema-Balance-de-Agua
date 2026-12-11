@@ -105,6 +105,17 @@ st.markdown(
         color: #0077b6;
         line-height: 1.15;
     }
+    .map-frame {
+        border: 2px solid #0077b6;
+        border-radius: 10px;
+        padding: 4px;
+        background-color: #ffffff;
+        box-shadow: 0 3px 10px rgba(0, 119, 182, 0.12);
+    }
+    .map-frame div[data-testid="stDeckGlJsonChart"] > div,
+    .map-frame iframe {
+        border-radius: 7px !important;
+    }
     .console-header {
         background-color: #0b1a29;
         color: #e2e8f0;
@@ -613,10 +624,10 @@ def sincronizar_sector_hidr_en_tabla(
 
 
 # ==============================================================================
-# SECCIÓN 7: Tarjetas KPI, mapa Pydeck y consola de registros a la derecha
+# SECCIÓN 7: Tarjetas KPI, mapa Pydeck con contorno y consola a la derecha
 # Sirve para mostrar los indicadores visuales, filtrar por sector, dibujar el
-# mapa Pydeck con sectores sin color visible y puntos de tamaño 3 junto a la
-# consola de registros a la derecha, y exportar los clientes sin sector.
+# mapa Pydeck con contorno, sectores sin color visible y puntos de tamaño 3
+# junto a la consola de registros a la derecha, y exportar clientes sin sector.
 # ==============================================================================
 def _render_kpi_cards(
     total_bd: int,
@@ -680,6 +691,51 @@ def _render_kpi_cards(
         "</div>"
     )
     st.markdown(html_kpis, unsafe_allow_html=True)
+
+
+def _render_consola_derecha():
+    _init_consola()
+    logs = st.session_state.consola_logs
+
+    st.markdown(
+        '<div class="console-header">'
+        '<span>🖥 CONSOLA DE REGISTROS</span>'
+        f'<span style="color:#00d4ff;">{len(logs)} eventos</span>'
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    lineas_html = []
+    for item in reversed(logs):
+        nivel = item.get("nivel", "INFO")
+        if nivel == "OK":
+            tag_cls = "log-tag-ok"
+        elif nivel == "WARN":
+            tag_cls = "log-tag-warn"
+        elif nivel == "BD":
+            tag_cls = "log-tag-bd"
+        else:
+            tag_cls = "log-tag-info"
+
+        lineas_html.append(
+            f'<div class="log-line">'
+            f'<span class="log-time">[{item["hora"]}]</span> '
+            f'<span class="{tag_cls}">[{nivel}]</span> '
+            f'<span>{item["mensaje"]}</span>'
+            f"</div>"
+        )
+
+    st.markdown(
+        f'<div class="console-box">{"".join(lineas_html)}</div>',
+        unsafe_allow_html=True,
+    )
+
+    if st.button("🧹 Limpiar consola", use_container_width=True, key="btn_limpiar_consola"):
+        ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
+        st.session_state.consola_logs = [
+            {"hora": ahora, "nivel": "INFO", "mensaje": "Consola limpiada."}
+        ]
+        st.rerun()
 
 
 def _df_a_records_ligeros(df: pd.DataFrame, conteo_por_sector: dict[str, int]) -> list[dict]:
@@ -848,7 +904,9 @@ def render_visor_interactivo(
                 tooltip=tooltip,
             )
 
+            st.markdown('<div class="map-frame">', unsafe_allow_html=True)
             st.pydeck_chart(deck, use_container_width=True, height=700)
+            st.markdown("</div>", unsafe_allow_html=True)
 
     with col_consola:
         consola_slot = st.empty()
