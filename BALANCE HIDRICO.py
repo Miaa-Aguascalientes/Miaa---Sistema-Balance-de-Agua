@@ -1,3 +1,8 @@
+# ==============================================================================
+# SECCIÓN 1: Imports, configuración de página (tema claro y favicon), CSS y caché
+# Sirve para inicializar dependencias, configurar el favicon y ancho completo,
+# aplicar el tema claro institucional y preparar la carpeta de caché en disco.
+# ==============================================================================
 import gzip
 import json
 import pickle
@@ -10,8 +15,15 @@ from shapely.geometry import Point, shape
 from shapely.strtree import STRtree
 from sqlalchemy import create_engine, text
 
+LOGO_MIAA_URL = (
+    "https://raw.githubusercontent.com/Miaa-Aguascalientes/Logos/"
+    "38504978c8f77a4dac38ad476f74dbdee6af2cad/LogoMIAA.svg"
+)
+FAVICON_MIAA_URL = "https://www.miaa.mx/favicon.ico"
+
 st.set_page_config(
     page_title="Mapa de Usuarios y Sectores — MIAA",
+    page_icon=FAVICON_MIAA_URL,
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -20,15 +32,30 @@ st.markdown(
     """
     <style>
     .stApp {
-        background-color: #050a10;
-        color: #e0f2fe;
+        background-color: #f4f7fb;
+        color: #0f172a;
+    }
+    section[data-testid="stSidebar"] {
+        background-color: #ffffff;
+        border-right: 1px solid #dbe4ee;
     }
     h1, h2, h3 {
-        color: #00d4ff !important;
+        color: #005b96 !important;
         font-family: 'Segoe UI', sans-serif;
     }
+    div[data-testid="stMetric"] {
+        background-color: #ffffff;
+        border: 1px solid #dbe4ee;
+        border-radius: 10px;
+        padding: 12px 16px;
+        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+    }
+    div[data-testid="stMetricLabel"] {
+        color: #475569 !important;
+        font-weight: 600;
+    }
     div[data-testid="stMetricValue"] {
-        color: #00ff88;
+        color: #0077b6 !important;
     }
     </style>
     """,
@@ -39,6 +66,11 @@ CACHE_DIR = Path(".cache_miaa")
 CACHE_DIR.mkdir(exist_ok=True)
 
 
+# ==============================================================================
+# SECCIÓN 2: Limpieza de nombres de sector y conexión a PostgreSQL
+# Sirve para validar/limpiar los nombres de sector (evitando tuplas o cadenas
+# corruptas) y mantener un pool de conexión reutilizable hacia PostgreSQL.
+# ==============================================================================
 def _limpiar_sector(val: object) -> str:
     if val is None:
         return "Sin sector"
@@ -65,6 +97,11 @@ def get_engine():
     )
 
 
+# ==============================================================================
+# SECCIÓN 3: Rutas de caché en disco y conteo total en PostgreSQL
+# Sirve para ubicar los archivos comprimidos de caché y consultar el total de
+# registros existentes en "Usuarios"."usuarios_miaa" para el KPI principal.
+# ==============================================================================
 def _ruta_cache_total_bd() -> Path:
     return CACHE_DIR / "total_usuarios_bd.pkl.gz"
 
@@ -107,6 +144,11 @@ def obtener_total_usuarios_bd(forzar_bd: bool = False) -> int:
     return total_int
 
 
+# ==============================================================================
+# SECCIÓN 4: Carga de sectores hidráulicos ("Sectorizacion"."sectores_hidr")
+# Sirve para extraer los polígonos de sectores en EPSG:4326 y convertirlos a
+# la estructura de geometrías que consume pydeck.PolygonLayer.
+# ==============================================================================
 @st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando sectores hidráulicos...")
 def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
     cache_file = _ruta_cache_sectores()
@@ -180,6 +222,11 @@ def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
     return features
 
 
+# ==============================================================================
+# SECCIÓN 5: Cruce espacial (STRtree) y carga de usuarios ("Usuarios"."usuarios_miaa")
+# Sirve para leer las coordenadas de usuarios en lotes, determinar en qué
+# sector cae cada punto mediante shapely.STRtree y guardar el resultado en caché.
+# ==============================================================================
 def _cruce_espacial_puntos_sectores(df: pd.DataFrame, sectores_data: list[dict]) -> pd.Series:
     """Asigna a cada fila de df el nombre de 'sector' donde cae su punto (lon, lat)."""
     if df.empty or not sectores_data:
@@ -317,6 +364,11 @@ def cargar_usuarios(
     return df
 
 
+# ==============================================================================
+# SECCIÓN 6: Sincronización del campo sector_hidr en PostgreSQL
+# Sirve para guardar en la columna "sector_hidr" de "Usuarios"."usuarios_miaa"
+# el nombre del sector asignado a cada cliente cuando se pulsa sincronizar.
+# ==============================================================================
 def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
     """Inserta en "Usuarios"."usuarios_miaa"."sector_hidr" el sector asignado a cada cliente."""
     if df_con_sector.empty:
@@ -363,17 +415,14 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
     return total_actualizados
 
 
-def _preparar_records_coloreados(df: pd.DataFrame) -> list[dict]:
-    """Pinta de rojo [255, 50, 50, 220] los puntos 'Sin sector' y de verde [0, 255, 136, 185] los asignados."""
-    es_sin_sector = (df["sector"] == "Sin sector").to_numpy(dtype=bool)[:, None]
-    colores = np.where(
-        es_sin_sector,
-        np.array([[255, 50, 50, 220]], dtype=np.int32),
-        np.array([[0, 255, 136, 185]], dtype=np.int32),
-    )
-    out = df[["cliente", "predio_viv", "sector", "lon", "lat"]].copy()
-    out["color_rgba"] = colores.tolist()
-    return out.to_dict(orient="records")
+# ==============================================================================
+# SECCIÓN 7: Capas independientes, selector de mapa (Claro/Negro) y visor Pydeck
+# Sirve para controlar el estilo del mapa base (claro u oscuro), activar/desactivar
+# de forma independiente las capas de sectores, usuarios con sector y usuarios sin
+# sector, mostrar indicadores y listar/exportar los clientes sin sector.
+# ==============================================================================
+def _df_a_records_ligeros(df: pd.DataFrame) -> list[dict]:
+    return df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
 
 
 @st.fragment
@@ -382,12 +431,12 @@ def render_visor_interactivo(
     sectores_data: list[dict],
     total_bd: int,
 ):
-    c_filtro, c_slider, c_capas, c_sin_sec = st.columns([3, 2, 2, 2])
+    c_filtro, c_slider, c_mapa_estilo = st.columns([3, 2, 2])
 
     with c_filtro:
         busqueda = st.text_input(
             "Buscar por cliente o predio_viv",
-            placeholder="Escribe cliente o predio_viv...",
+            placeholder="Buscar cliente o predio_viv...",
             label_visibility="collapsed",
         ).strip()
 
@@ -400,11 +449,22 @@ def render_visor_interactivo(
             label_visibility="collapsed",
         )
 
-    with c_capas:
-        mostrar_sectores = st.checkbox("Mostrar sectores_hidr", value=True)
+    with c_mapa_estilo:
+        estilo_mapa = st.radio(
+            "Mapa base",
+            options=["Mapa Claro", "Mapa Negro"],
+            index=0,
+            horizontal=True,
+            label_visibility="collapsed",
+        )
 
-    with c_sin_sec:
-        solo_sin_sector = st.checkbox('Solo "Sin sector"', value=False)
+    c_capa_1, c_capa_2, c_capa_3 = st.columns(3)
+    with c_capa_1:
+        mostrar_sectores = st.checkbox("Capa: Sectores hidráulicos", value=True)
+    with c_capa_2:
+        mostrar_con_sector = st.checkbox("Capa: Usuarios con sector", value=True)
+    with c_capa_3:
+        mostrar_sin_sector = st.checkbox("Capa: Usuarios sin sector", value=True)
 
     sectores_disponibles = sorted(
         {_limpiar_sector(item["sector"]) for item in sectores_data}
@@ -416,10 +476,7 @@ def render_visor_interactivo(
         index=0,
     )
 
-    if solo_sin_sector:
-        poligonos_visibles = sectores_data if mostrar_sectores else []
-        df_sect = df_base[df_base["sector"] == "Sin sector"]
-    elif sector_seleccionado != "Todos los sectores":
+    if sector_seleccionado != "Todos los sectores":
         poligonos_visibles = [
             item for item in sectores_data if item["sector"] == sector_seleccionado
         ]
@@ -434,26 +491,31 @@ def render_visor_interactivo(
             df_sect["cliente"].str.lower().str.contains(b_lower, na=False, regex=False)
             | df_sect["predio_viv"].str.lower().str.contains(b_lower, na=False, regex=False)
         )
-        df_view = df_sect.loc[mask, ["cliente", "predio_viv", "sector", "lon", "lat"]]
+        df_filtrado = df_sect.loc[mask, ["cliente", "predio_viv", "sector", "lon", "lat"]]
     else:
-        df_view = df_sect[["cliente", "predio_viv", "sector", "lon", "lat"]]
+        df_filtrado = df_sect[["cliente", "predio_viv", "sector", "lon", "lat"]]
 
-    sin_sector_count = int((df_base["sector"] == "Sin sector").sum()) if not df_base.empty else 0
+    df_con_sector = df_filtrado[df_filtrado["sector"] != "Sin sector"] if mostrar_con_sector else df_filtrado.iloc[0:0]
+    df_sin_sector = df_filtrado[df_filtrado["sector"] == "Sin sector"] if mostrar_sin_sector else df_filtrado.iloc[0:0]
+
+    puntos_visibles_total = len(df_con_sector) + len(df_sin_sector)
+    sin_sector_global = int((df_base["sector"] == "Sin sector").sum()) if not df_base.empty else 0
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Total en BD (usuarios_miaa)", f"{total_bd:,}")
-    m2.metric("Puntos en mapa", f"{len(df_view):,}")
-    m3.metric("Polígonos de sector", f"{len(poligonos_visibles):,}")
-    m4.metric("Sin sector", f"{sin_sector_count:,}")
+    m2.metric("Puntos visibles en mapa", f"{puntos_visibles_total:,}")
+    m3.metric("Polígonos de sector", f"{len(poligonos_visibles) if mostrar_sectores else 0:,}")
+    m4.metric("Usuarios sin sector", f"{sin_sector_global:,}")
 
-    if df_view.empty and (not mostrar_sectores or not poligonos_visibles):
-        st.warning("Sin coincidencias para los filtros aplicados.")
+    if puntos_visibles_total == 0 and (not mostrar_sectores or not poligonos_visibles):
+        st.warning("No hay capas o registros visibles con los filtros actuales.")
         return
 
-    if not df_view.empty:
-        lat_centro = float(df_view["lat"].mean())
-        lon_centro = float(df_view["lon"].mean())
-        zoom_nivel = 15.0 if busqueda else (12.5 if solo_sin_sector else 11.5)
+    df_para_centro = pd.concat([df_con_sector, df_sin_sector], ignore_index=True)
+    if not df_para_centro.empty:
+        lat_centro = float(df_para_centro["lat"].mean())
+        lon_centro = float(df_para_centro["lon"].mean())
+        zoom_nivel = 15.0 if busqueda else (12.5 if (mostrar_sin_sector and not mostrar_con_sector) else 11.5)
     else:
         lat_centro = 21.8853
         lon_centro = -102.2916
@@ -466,6 +528,17 @@ def render_visor_interactivo(
         pitch=0,
     )
 
+    es_mapa_negro = estilo_mapa == "Mapa Negro"
+    map_style_url = (
+        "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
+        if es_mapa_negro
+        else "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
+    )
+
+    color_borde_sector = [0, 229, 255, 220] if es_mapa_negro else [0, 119, 182, 220]
+    color_relleno_sector = [0, 212, 255, 35] if es_mapa_negro else [0, 119, 182, 28]
+    color_borde_punto = [255, 255, 255, 200] if es_mapa_negro else [15, 23, 42, 160]
+
     layers = []
 
     if mostrar_sectores and poligonos_visibles:
@@ -473,25 +546,25 @@ def render_visor_interactivo(
             "PolygonLayer",
             data=poligonos_visibles,
             get_polygon="polygon",
-            get_fill_color=[0, 212, 255, 35],
-            get_line_color=[0, 229, 255, 220],
+            get_fill_color=color_relleno_sector,
+            get_line_color=color_borde_sector,
             line_width_min_pixels=1.5,
             stroked=True,
             filled=True,
             extruded=False,
             pickable=True,
             auto_highlight=True,
-            highlight_color=[195, 0, 255, 90],
+            highlight_color=[195, 0, 255, 85],
         )
         layers.append(capa_sectores)
 
-    if not df_view.empty:
-        capa_usuarios = pdk.Layer(
+    if mostrar_con_sector and not df_con_sector.empty:
+        capa_con_sector = pdk.Layer(
             "ScatterplotLayer",
-            data=_preparar_records_coloreados(df_view),
+            data=_df_a_records_ligeros(df_con_sector),
             get_position=["lon", "lat"],
-            get_fill_color="color_rgba",
-            get_line_color=[255, 255, 255, 220],
+            get_fill_color=[0, 200, 100, 190] if not es_mapa_negro else [0, 255, 136, 185],
+            get_line_color=color_borde_punto,
             get_radius=radio_punto,
             radius_min_pixels=2,
             radius_max_pixels=14,
@@ -499,7 +572,23 @@ def render_visor_interactivo(
             auto_highlight=True,
             highlight_color=[255, 215, 0, 255],
         )
-        layers.append(capa_usuarios)
+        layers.append(capa_con_sector)
+
+    if mostrar_sin_sector and not df_sin_sector.empty:
+        capa_sin_sector = pdk.Layer(
+            "ScatterplotLayer",
+            data=_df_a_records_ligeros(df_sin_sector),
+            get_position=["lon", "lat"],
+            get_fill_color=[225, 29, 72, 230],
+            get_line_color=[255, 255, 255, 230],
+            get_radius=radio_punto + 1,
+            radius_min_pixels=3,
+            radius_max_pixels=16,
+            pickable=True,
+            auto_highlight=True,
+            highlight_color=[255, 215, 0, 255],
+        )
+        layers.append(capa_sin_sector)
 
     tooltip = {
         "html": (
@@ -520,32 +609,46 @@ def render_visor_interactivo(
     deck = pdk.Deck(
         layers=layers,
         initial_view_state=view_state,
-        map_style="https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json",
+        map_style=map_style_url,
         tooltip=tooltip,
     )
 
     st.pydeck_chart(deck, use_container_width=True, height=700)
 
-    df_sin_sec = df_base[df_base["sector"] == "Sin sector"][["cliente", "predio_viv", "sector", "lon", "lat"]]
-    with st.expander(f'Ver clientes "Sin sector" ({len(df_sin_sec):,})'):
-        if df_sin_sec.empty:
+    df_sin_sec_tabla = df_base[df_base["sector"] == "Sin sector"][
+        ["cliente", "predio_viv", "sector", "lon", "lat"]
+    ]
+    with st.expander(f'Ver clientes "Sin sector" ({len(df_sin_sec_tabla):,})'):
+        if df_sin_sec_tabla.empty:
             st.info('No hay registros marcados como "Sin sector".')
         else:
-            st.dataframe(df_sin_sec, use_container_width=True, height=280)
+            st.dataframe(df_sin_sec_tabla, use_container_width=True, height=280)
             st.download_button(
                 label="Descargar CSV Sin sector",
-                data=df_sin_sec.to_csv(index=False).encode("utf-8"),
+                data=df_sin_sec_tabla.to_csv(index=False).encode("utf-8"),
                 file_name="clientes_sin_sector.csv",
                 mime="text/csv",
             )
 
 
-st.title("Mapa de Usuarios y Sectores — MIAA")
+# ==============================================================================
+# SECCIÓN 8: Encabezado con Logo MIAA, Sidebar, ejecución y renderizado principal
+# Sirve para mostrar el logotipo institucional de MIAA, gestionar los controles
+# laterales (volumen de consulta, sincronizar sector_hidr en PostgreSQL y recargar)
+# y dibujar el visor interactivo.
+# ==============================================================================
+col_logo, col_titulo = st.columns([1, 6], vertical_alignment="center")
+with col_logo:
+    st.image(LOGO_MIAA_URL, width=150)
+with col_titulo:
+    st.title("Mapa de Usuarios y Sectores — MIAA")
 
 if "forzar_bd" not in st.session_state:
     st.session_state.forzar_bd = False
 
 with st.sidebar:
+    st.image(LOGO_MIAA_URL, use_container_width=True)
+    st.divider()
     st.header("Carga de datos")
     opcion_carga = st.radio(
         "Registros a consultar",
@@ -563,8 +666,8 @@ with st.sidebar:
         "Muestra 50,000": 50_000,
     }
 
-    btn_sincronizar = st.button("💾 Sincronizar sector_hidr en PostgreSQL")
-    btn_recargar = st.button("🔄 Recargar desde PostgreSQL")
+    btn_sincronizar = st.button("💾 Sincronizar sector_hidr en PostgreSQL", use_container_width=True)
+    btn_recargar = st.button("🔄 Recargar desde PostgreSQL", use_container_width=True)
 
 total_bd = obtener_total_usuarios_bd(forzar_bd=st.session_state.forzar_bd)
 sectores_data = cargar_sectores(forzar_bd=st.session_state.forzar_bd)
