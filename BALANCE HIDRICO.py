@@ -37,7 +37,7 @@ CACHE_DIR = Path(".cache_miaa")
 CACHE_DIR.mkdir(exist_ok=True)
 
 
-def _limpiar_nombre_sector(val: object) -> str:
+def _limpiar_sector(val: object) -> str:
     if val is None:
         return "Sin sector"
     s = str(val).strip()
@@ -63,7 +63,7 @@ def get_engine():
     )
 
 
-def sincronizar_sector_hidr_en_postgres(batch_size: int = 50_000, recalcular_todo: bool = True) -> int:
+def sincronizar_sector_hidr_en_postgres(batch_size: int = 50_000) -> int:
     """Cruza espacialmente usuarios_miaa.geom con sectores_hidr.geom y guarda el sector en sector_hidr."""
     engine = get_engine()
 
@@ -86,18 +86,13 @@ def sincronizar_sector_hidr_en_postgres(batch_size: int = 50_000, recalcular_tod
         """
     )
 
-    with engine.begin() as conn:
-        conn.execute(prep_sql)
-        if recalcular_todo:
-            conn.execute(
-                text(
-                    """
-                    UPDATE "Usuarios"."usuarios_miaa"
-                    SET "sector_hidr" = NULL
-                    WHERE geom IS NOT NULL;
-                    """
-                )
-            )
+    reset_sql = text(
+        """
+        UPDATE "Usuarios"."usuarios_miaa"
+        SET "sector_hidr" = NULL
+        WHERE geom IS NOT NULL;
+        """
+    )
 
     batch_sql = text(
         """
@@ -156,6 +151,10 @@ def sincronizar_sector_hidr_en_postgres(batch_size: int = 50_000, recalcular_tod
         """
     )
 
+    with engine.begin() as conn:
+        conn.execute(prep_sql)
+        conn.execute(reset_sql)
+
     total_actualizados = 0
     while True:
         with engine.begin() as conn:
@@ -177,8 +176,8 @@ def _ruta_cache_sectores() -> Path:
     return CACHE_DIR / "sectores_hidr.pkl.gz"
 
 
-@st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando usuarios en caché/BD...")
-def cargar_usuarios_rapido(limite: int | None = None, forzar_bd: bool = False) -> pd.DataFrame:
+@st.cache_data(ttl=86400, persist="disk", show_spinner="Consultando usuarios en PostgreSQL...")
+def cargar_usuarios(limite: int | None = None, forzar_bd: bool = False) -> pd.DataFrame:
     cache_file = _ruta_cache_usuarios(limite)
 
     if cache_file.exists() and not forzar_bd:
@@ -186,7 +185,7 @@ def cargar_usuarios_rapido(limite: int | None = None, forzar_bd: bool = False) -
             with gzip.open(cache_file, "rb") as f:
                 df_cached = pickle.load(f)
             if isinstance(df_cached, pd.DataFrame) and not df_cached.empty:
-                df_cached["sector"] = df_cached["sector"].map(_limpiar_nombre_sector)
+                df_cached["sector"] = df_cached["sector"].map(_limpiar_sector)
                 return df_cached
         except Exception:
             pass
@@ -194,13 +193,31 @@ def cargar_usuarios_rapido(limite: int | None = None, forzar_bd: bool = False) -
     engine = get_engine()
     limit_sql = f"LIMIT {int(limite)}" if limite else ""
 
+    # Cruza espacialmente usuarios_miaa con sectores_hidr y usa sector_hidr si ya está poblado
     query = text(
         f"""
-        WITH u_norm AS (
+        WITH sectores_prep AS MATERIALIZED (
+            SELECT
+                BTRIM(sector::text) AS nombre_sector,
+                ST_Transform(
+                    ST_Force2D(
+                        CASE
+                            WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
+                            ELSE geom
+                        END
+                    ),
+                    4326
+                ) AS geom_4326
+            FROM "Sectorizacion"."sectores_hidr"
+            WHERE geom IS NOT NULL
+              AND sector IS NOT NULL
+              AND BTRIM(sector::text) <> ''
+        ),
+        u_base AS (
             SELECT
                 cliente::text AS cliente,
                 predio_viv::text AS predio_viv,
-                COALESCE(NULLIF(BTRIM("sector_hidr"::text), ''), 'Sin sector') AS sector,
+                NULLIF(BTRIM("sector_hidr"::text), '') AS sector_guardado,
                 ST_Transform(
                     ST_Force2D(
                         CASE
@@ -213,15 +230,30 @@ def cargar_usuarios_rapido(limite: int | None = None, forzar_bd: bool = False) -
             FROM "Usuarios"."usuarios_miaa"
             WHERE geom IS NOT NULL
             {limit_sql}
+        ),
+        coords AS (
+            SELECT
+                ub.cliente,
+                ub.predio_viv,
+                COALESCE(ub.sector_guardado, sub.nombre_sector, 'Sin sector') AS sector,
+                ROUND(ST_X(ub.geom_4326)::numeric, 5) AS lon,
+                ROUND(ST_Y(ub.geom_4326)::numeric, 5) AS lat
+            FROM u_base AS ub
+            LEFT JOIN LATERAL (
+                SELECT sp.nombre_sector
+                FROM sectores_prep AS sp
+                WHERE ub.sector_guardado IS NULL
+                  AND sp.geom_4326 IS NOT NULL
+                  AND ub.geom_4326 IS NOT NULL
+                  AND ST_Intersects(sp.geom_4326, ub.geom_4326)
+                LIMIT 1
+            ) AS sub ON TRUE
+            WHERE ub.geom_4326 IS NOT NULL
         )
-        SELECT
-            cliente,
-            predio_viv,
-            sector,
-            ROUND(ST_X(geom_4326)::numeric, 5) AS lon,
-            ROUND(ST_Y(geom_4326)::numeric, 5) AS lat
-        FROM u_norm
-        WHERE geom_4326 IS NOT NULL;
+        SELECT cliente, predio_viv, sector, lon, lat
+        FROM coords
+        WHERE lon BETWEEN -103.0 AND -101.5
+          AND lat BETWEEN 21.5 AND 22.5;
         """
     )
 
@@ -236,14 +268,11 @@ def cargar_usuarios_rapido(limite: int | None = None, forzar_bd: bool = False) -
     df = pd.concat(chunks, ignore_index=True)
     df["lon"] = pd.to_numeric(df["lon"], errors="coerce").astype(np.float32)
     df["lat"] = pd.to_numeric(df["lat"], errors="coerce").astype(np.float32)
-    df = df.dropna(subset=["lon", "lat"])
-    df = df[
-        df["lon"].between(-103.0, -101.5) & df["lat"].between(21.5, 22.5)
-    ].reset_index(drop=True)
+    df = df.dropna(subset=["lon", "lat"]).reset_index(drop=True)
 
-    df["cliente"] = df["cliente"].fillna("").str.strip()
-    df["predio_viv"] = df["predio_viv"].fillna("").str.strip()
-    df["sector"] = df["sector"].map(_limpiar_nombre_sector)
+    df["cliente"] = df["cliente"].fillna("Sin dato").str.strip()
+    df["predio_viv"] = df["predio_viv"].fillna("S/D").str.strip()
+    df["sector"] = df["sector"].map(_limpiar_sector)
 
     try:
         with gzip.open(cache_file, "wb", compresslevel=3) as f:
@@ -254,8 +283,8 @@ def cargar_usuarios_rapido(limite: int | None = None, forzar_bd: bool = False) -
     return df
 
 
-@st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando sectores hidráulicos...")
-def cargar_sectores_rapido(forzar_bd: bool = False) -> list[dict]:
+@st.cache_data(ttl=86400, persist="disk", show_spinner="Consultando sectores hidráulicos...")
+def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
     cache_file = _ruta_cache_sectores()
 
     if cache_file.exists() and not forzar_bd:
@@ -268,6 +297,7 @@ def cargar_sectores_rapido(forzar_bd: bool = False) -> list[dict]:
             pass
 
     engine = get_engine()
+
     query = text(
         """
         SELECT
@@ -294,9 +324,12 @@ def cargar_sectores_rapido(forzar_bd: bool = False) -> list[dict]:
     with engine.connect() as conn:
         df_sec = pd.read_sql(query, conn)
 
+    if df_sec.empty:
+        return []
+
     features: list[dict] = []
     for row in df_sec.itertuples(index=False):
-        nombre_sector = _limpiar_nombre_sector(row.sector)
+        nombre_sector = _limpiar_sector(row.sector)
         if nombre_sector == "Sin sector" or not row.geojson:
             continue
         try:
@@ -335,7 +368,7 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     with c_filtro:
         busqueda = st.text_input(
             "Buscar por cliente o predio_viv",
-            placeholder="Ej. 835971 o 795005-6...",
+            placeholder="Escribe cliente o predio_viv...",
             label_visibility="collapsed",
         ).strip()
 
@@ -351,17 +384,13 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     with c_capas:
         mostrar_sectores = st.checkbox("Mostrar sectores_hidr", value=True)
 
-    sectores_en_datos = sorted(
-        {_limpiar_nombre_sector(x) for x in df_base["sector"].dropna().unique().tolist()}
+    sectores_disponibles = sorted(
+        {_limpiar_sector(item["sector"]) for item in sectores_data}
+        | {_limpiar_sector(x) for x in df_base["sector"].dropna().unique().tolist()}
     )
-    sectores_en_capa = sorted({_limpiar_nombre_sector(item["sector"]) for item in sectores_data})
-    opciones_sector = ["Todos los sectores"] + sorted(
-        set(sectores_en_datos) | set(sectores_en_capa)
-    )
-
     sector_seleccionado = st.selectbox(
         "Filtrar por sector",
-        options=opciones_sector,
+        options=["Todos los sectores"] + sectores_disponibles,
         index=0,
     )
 
@@ -369,28 +398,25 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
         poligonos_visibles = [
             item for item in sectores_data if item["sector"] == sector_seleccionado
         ]
-        df_view = df_base[df_base["sector"] == sector_seleccionado]
+        df_sect = df_base[df_base["sector"] == sector_seleccionado]
     else:
         poligonos_visibles = sectores_data
-        df_view = df_base
+        df_sect = df_base
 
     if busqueda:
         b_lower = busqueda.lower()
         mask = (
-            df_view["cliente"].str.lower().str.contains(b_lower, na=False, regex=False)
-            | df_view["predio_viv"].str.lower().str.contains(b_lower, na=False, regex=False)
+            df_sect["cliente"].str.lower().str.contains(b_lower, na=False, regex=False)
+            | df_sect["predio_viv"].str.lower().str.contains(b_lower, na=False, regex=False)
         )
-        df_view = df_view.loc[mask, ["cliente", "predio_viv", "sector", "lon", "lat"]]
+        df_view = df_sect.loc[mask, ["cliente", "predio_viv", "sector", "lon", "lat"]]
     else:
-        df_view = df_view[["cliente", "predio_viv", "sector", "lon", "lat"]]
+        df_view = df_sect[["cliente", "predio_viv", "sector", "lon", "lat"]]
 
-    sin_sector_count = int((df_view["sector"] == "Sin sector").sum()) if not df_view.empty else 0
-
-    m1, m2, m3, m4 = st.columns(4)
+    m1, m2, m3 = st.columns(3)
     m1.metric("Puntos en mapa", f"{len(df_view):,}")
     m2.metric("Total cargados", f"{len(df_base):,}")
-    m3.metric("Polígonos visibles", f"{len(poligonos_visibles):,}")
-    m4.metric("Sin sector", f"{sin_sector_count:,}")
+    m3.metric("Polígonos de sector", f"{len(poligonos_visibles):,}")
 
     if df_view.empty and (not mostrar_sectores or not poligonos_visibles):
         st.warning("Sin coincidencias para los filtros aplicados.")
@@ -399,9 +425,7 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     if not df_view.empty:
         lat_centro = float(df_view["lat"].mean())
         lon_centro = float(df_view["lon"].mean())
-        zoom_nivel = (
-            15.0 if busqueda else (13.0 if sector_seleccionado != "Todos los sectores" else 11.5)
-        )
+        zoom_nivel = 15.0 if busqueda else 11.5
     else:
         lat_centro = 21.8853
         lon_centro = -102.2916
@@ -481,7 +505,7 @@ if "forzar_bd" not in st.session_state:
     st.session_state.forzar_bd = False
 
 with st.sidebar:
-    st.header("Carga y caché")
+    st.header("Carga de datos")
     opcion_carga = st.radio(
         "Registros a consultar",
         options=[
@@ -499,18 +523,19 @@ with st.sidebar:
     }
 
     if st.button("🔄 Sincronizar desde PostgreSQL"):
-        with st.spinner("Ejecutando spatial join y actualizando sector_hidr..."):
-            actualizados = sincronizar_sector_hidr_en_postgres(batch_size=50_000, recalcular_todo=True)
+        with st.spinner("Actualizando sector_hidr por cruce espacial en PostgreSQL..."):
+            actualizados = sincronizar_sector_hidr_en_postgres(batch_size=50_000)
         st.session_state.forzar_bd = True
         st.cache_data.clear()
-        st.toast(f"Actualizados {actualizados:,} registros en sector_hidr")
+        st.toast(f"Sincronizados {actualizados:,} registros en sector_hidr")
         st.rerun()
 
-df_usuarios = cargar_usuarios_rapido(
-    limite=limites[opcion_carga],
-    forzar_bd=st.session_state.forzar_bd,
-)
-sectores_data = cargar_sectores_rapido(forzar_bd=st.session_state.forzar_bd)
+    if st.button("Limpiar caché y recargar"):
+        st.cache_data.clear()
+        st.rerun()
+
+df_usuarios = cargar_usuarios(limite=limites[opcion_carga], forzar_bd=st.session_state.forzar_bd)
+sectores_data = cargar_sectores(forzar_bd=st.session_state.forzar_bd)
 
 if st.session_state.forzar_bd:
     st.session_state.forzar_bd = False
