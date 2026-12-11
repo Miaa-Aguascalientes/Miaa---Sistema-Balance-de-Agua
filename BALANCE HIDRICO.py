@@ -1,20 +1,16 @@
 # ==============================================================================
 # SECCIÓN 1: Imports, configuración de página (tema claro y favicon), CSS y caché
-# Sirve para inicializar dependencias, configurar favicon y ancho completo, aplicar
-# el diseño claro tipo MIAA con tarjetas KPI visuales y preparar .cache_miaa.
+# Sirve para inicializar dependencias, configurar el favicon y ancho completo,
+# aplicar el tema claro institucional con tarjetas KPI visuales y preparar caché.
 # ==============================================================================
 import gzip
-import hashlib
 import json
 import pickle
-from datetime import datetime
 from pathlib import Path
-from zoneinfo import ZoneInfo
-import folium
 import numpy as np
 import pandas as pd
+import pydeck as pdk
 import streamlit as st
-import streamlit.components.v1 as components
 from shapely.geometry import Point, shape
 from shapely.strtree import STRtree
 from sqlalchemy import create_engine, text
@@ -36,34 +32,17 @@ st.markdown(
     """
     <style>
     .stApp {
-        background-color: #f4f6f9;
-        color: #1e293b;
+        background-color: #f4f7fb;
+        color: #0f172a;
         font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
     }
     section[data-testid="stSidebar"] {
         background-color: #ffffff;
-        border-right: 1px solid #e2e8f0;
+        border-right: 1px solid #dbe4ee;
     }
-    .miaa-header-bar {
-        background-color: #ffffff;
-        border: 1px solid #e2e8f0;
-        border-radius: 10px;
-        padding: 12px 20px;
-        margin-bottom: 14px;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
-    }
-    .miaa-header-title {
-        font-size: 1.35rem;
-        font-weight: 700;
-        color: #0f172a;
-        margin: 0;
-    }
-    .miaa-header-date {
-        font-size: 0.82rem;
-        color: #64748b;
+    h1, h2, h3 {
+        color: #005b96 !important;
+        font-family: 'Segoe UI', sans-serif;
     }
     .kpi-grid {
         display: grid;
@@ -83,7 +62,7 @@ st.markdown(
     }
     .kpi-card {
         background-color: #ffffff;
-        border: 1px solid #e2e8f0;
+        border: 1px solid #dbe4ee;
         border-left-width: 5px;
         border-left-style: solid;
         border-radius: 10px;
@@ -119,7 +98,7 @@ st.markdown(
     .kpi-value {
         font-size: 1.5rem;
         font-weight: 800;
-        color: #0f172a;
+        color: #0077b6;
         line-height: 1.15;
     }
     </style>
@@ -132,18 +111,10 @@ CACHE_DIR.mkdir(exist_ok=True)
 
 
 # ==============================================================================
-# SECCIÓN 2: Limpieza de nombres de sector, paleta de colores y conexión BD
-# Sirve para validar/limpiar nombres de sector, asignar un color distinto a cada
-# sector y mantener un pool de conexión reutilizable hacia PostgreSQL.
+# SECCIÓN 2: Limpieza de nombres de sector y conexión a PostgreSQL
+# Sirve para validar/limpiar los nombres de sector (evitando tuplas o cadenas
+# corruptas) y mantener un pool de conexión reutilizable hacia PostgreSQL.
 # ==============================================================================
-PALETA_SECTORES = [
-    "#38bdf8", "#34d399", "#fbbf24", "#f472b6", "#a78bfa",
-    "#fb923c", "#2dd4bf", "#60a5fa", "#a3e635", "#f87171",
-    "#c084fc", "#4ade80", "#facc15", "#22d3ee", "#e879f9",
-    "#818cf8", "#f97316", "#14b8a6", "#84cc16", "#ec4899",
-]
-
-
 def _limpiar_sector(val: object) -> str:
     if val is None:
         return "Sin sector"
@@ -153,12 +124,6 @@ def _limpiar_sector(val: object) -> str:
     if s.startswith("(") or s.count(",") >= 3 or len(s) > 60:
         return "Sin sector"
     return s
-
-
-def _color_por_sector(nombre_sector: str) -> str:
-    digest = hashlib.md5(nombre_sector.encode("utf-8")).hexdigest()
-    idx = int(digest, 16) % len(PALETA_SECTORES)
-    return PALETA_SECTORES[idx]
 
 
 @st.cache_resource
@@ -225,8 +190,8 @@ def obtener_total_usuarios_bd(forzar_bd: bool = False) -> int:
 
 # ==============================================================================
 # SECCIÓN 4: Carga de sectores hidráulicos ("Sectorizacion"."sectores_hidr")
-# Sirve para extraer los polígonos de sectores en EPSG:4326 y asignarles un
-# color distinto para su visualización en el mapa.
+# Sirve para extraer los polígonos de sectores en EPSG:4326 y convertirlos a
+# la estructura de geometrías que consume pydeck.PolygonLayer.
 # ==============================================================================
 @st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando sectores hidráulicos...")
 def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
@@ -237,8 +202,6 @@ def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
             with gzip.open(cache_file, "rb") as f:
                 data_cached = pickle.load(f)
             if isinstance(data_cached, list) and data_cached:
-                for item in data_cached:
-                    item["color"] = _color_por_sector(item["sector"])
                 return data_cached
         except Exception:
             pass
@@ -288,12 +251,11 @@ def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
         if not coords:
             continue
 
-        color_hex = _color_por_sector(nombre_sector)
         if geom_type == "Polygon":
-            features.append({"sector": nombre_sector, "polygon": coords, "color": color_hex})
+            features.append({"sector": nombre_sector, "polygon": coords})
         elif geom_type == "MultiPolygon":
             for poly_coords in coords:
-                features.append({"sector": nombre_sector, "polygon": poly_coords, "color": color_hex})
+                features.append({"sector": nombre_sector, "polygon": poly_coords})
 
     try:
         with gzip.open(cache_file, "wb", compresslevel=3) as f:
@@ -498,18 +460,17 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
 
 
 # ==============================================================================
-# SECCIÓN 7: Tarjetas KPI visuales y mapa rápido en Canvas con botón de capas
-# Sirve para renderizar las tarjetas KPI visuales, dibujar los puntos en Canvas
-# de Leaflet, incluir el botón con ícono de capas apiladas que despliega/oculta
-# el panel de Mapa Base y Capas, y listar/exportar clientes sin sector.
+# SECCIÓN 7: Tarjetas KPI visuales, selector de capas y visor Pydeck sin color
+# Sirve para mostrar los indicadores visuales, controlar mapa base y capas con
+# botón de capas apiladas, dibujar sectores sin relleno de color y puntos en
+# Pydeck, y listar/exportar clientes sin sector.
 # ==============================================================================
 def _render_kpi_cards(
     total_bd: int,
-    total_cargados: int,
-    poligonos_visibles: int,
-    sin_sector_count: int,
+    puntos_visibles_total: int,
+    poligonos_visibles_count: int,
+    sin_sector_global: int,
 ):
-    """Dibuja 4 tarjetas KPI visuales con borde de color e ícono SVG a la izquierda."""
     html_kpis = (
         '<div class="kpi-grid">'
         '<div class="kpi-card" style="border-left-color: #0284c7;">'
@@ -533,21 +494,21 @@ def _render_kpi_cards(
         "</svg>"
         "</div>"
         '<div class="kpi-body">'
-        '<div class="kpi-label">TOTAL CARGADOS</div>'
-        f'<div class="kpi-value">{total_cargados:,}</div>'
+        '<div class="kpi-label">PUNTOS VISIBLES EN MAPA</div>'
+        f'<div class="kpi-value">{puntos_visibles_total:,}</div>'
         "</div>"
         "</div>"
         '<div class="kpi-card" style="border-left-color: #0d9488;">'
         '<div class="kpi-icon-box">'
         '<svg width="34" height="34" viewBox="0 0 24 24" fill="none">'
-        '<path d="M3 6L9 3.5L15 6L21 3.5V18L15 20.5L9 18L3 20.5V6Z" fill="#0d9488" fill-opacity="0.18" stroke="#0d9488" stroke-width="2" stroke-linejoin="round"/>'
-        '<circle cx="12" cy="10.5" r="2.3" fill="#0d9488"/>'
-        '<path d="M12 12.8C10.5 12.8 9.4 13.8 9.4 15.2H14.6C14.6 13.8 13.5 12.8 12 12.8Z" fill="#0d9488"/>'
+        '<polygon points="12,3 21,8 12,13 3,8" fill="#0d9488" fill-opacity="0.2" stroke="#0d9488" stroke-width="2" stroke-linejoin="round"/>'
+        '<polyline points="3,12.5 12,17.5 21,12.5" fill="none" stroke="#0d9488" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+        '<polyline points="3,17 12,22 21,17" fill="none" stroke="#0d9488" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
         "</svg>"
         "</div>"
         '<div class="kpi-body">'
         '<div class="kpi-label">POLÍGONOS DE SECTOR</div>'
-        f'<div class="kpi-value">{poligonos_visibles:,}</div>'
+        f'<div class="kpi-value">{poligonos_visibles_count:,}</div>'
         "</div>"
         "</div>"
         '<div class="kpi-card" style="border-left-color: #dc2626;">'
@@ -559,8 +520,8 @@ def _render_kpi_cards(
         "</svg>"
         "</div>"
         '<div class="kpi-body">'
-        '<div class="kpi-label">SIN SECTOR</div>'
-        f'<div class="kpi-value">{sin_sector_count:,}</div>'
+        '<div class="kpi-label">USUARIOS SIN SECTOR</div>'
+        f'<div class="kpi-value">{sin_sector_global:,}</div>'
         "</div>"
         "</div>"
         "</div>"
@@ -568,293 +529,8 @@ def _render_kpi_cards(
     st.markdown(html_kpis, unsafe_allow_html=True)
 
 
-def _geojson_polygon_a_latlon(coords: list) -> list[list[list[float]]]:
-    """Convierte coordenadas GeoJSON [lon, lat] a Folium [lat, lon] por anillo."""
-    rings_latlon = []
-    for ring in coords:
-        rings_latlon.append([[float(pt[1]), float(pt[0])] for pt in ring if len(pt) >= 2])
-    return rings_latlon
-
-
-def _df_a_compact_list(df: pd.DataFrame) -> list[list]:
-    """Convierte df a lista compacta [lat, lon, sector, cliente, predio_viv] para Canvas."""
-    if df.empty:
-        return []
-    lats = np.round(df["lat"].to_numpy(dtype=np.float64), 6)
-    lons = np.round(df["lon"].to_numpy(dtype=np.float64), 6)
-    sectores = df["sector"].astype(str).tolist()
-    clientes = df["cliente"].astype(str).tolist()
-    predios = df["predio_viv"].astype(str).tolist()
-    return [
-        [float(la), float(lo), se, cl, pr]
-        for la, lo, se, cl, pr in zip(lats, lons, sectores, clientes, predios)
-    ]
-
-
-def _construir_html_mapa_canvas(
-    df_con_sector: pd.DataFrame,
-    df_sin_sector: pd.DataFrame,
-    poligonos_visibles: list[dict],
-    lat_centro: float,
-    lon_centro: float,
-    zoom_nivel: int,
-) -> str:
-    m = folium.Map(
-        location=[lat_centro, lon_centro],
-        zoom_start=zoom_nivel,
-        tiles=None,
-        prefer_canvas=True,
-        control_scale=True,
-    )
-
-    tile_osm = folium.TileLayer(
-        tiles="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
-        attr="OpenStreetMap",
-        name="OpenStreetMap",
-        overlay=False,
-        control=False,
-        show=True,
-    )
-    tile_dark = folium.TileLayer(
-        tiles="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
-        attr="CARTO",
-        name="Modo Oscuro (CARTO)",
-        overlay=False,
-        control=False,
-        show=False,
-    )
-    tile_sat = folium.TileLayer(
-        tiles="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
-        attr="Google Satellite",
-        name="Satélite con Calles",
-        overlay=False,
-        control=False,
-        show=False,
-    )
-    tile_light = folium.TileLayer(
-        tiles="https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png",
-        attr="CARTO Light",
-        name="Vista Clara",
-        overlay=False,
-        control=False,
-        show=False,
-    )
-
-    tile_osm.add_to(m)
-    tile_dark.add_to(m)
-    tile_sat.add_to(m)
-    tile_light.add_to(m)
-
-    fg_sectores = folium.FeatureGroup(name="Polígonos Sectores (sectores_hidr)", show=True)
-    for item in poligonos_visibles:
-        color_fill = item.get("color") or _color_por_sector(item["sector"])
-        rings = _geojson_polygon_a_latlon(item["polygon"])
-        if not rings or not rings[0]:
-            continue
-        folium.Polygon(
-            locations=rings,
-            color="#1e293b",
-            weight=1.6,
-            opacity=0.85,
-            fill=True,
-            fill_color=color_fill,
-            fill_opacity=0.45,
-            tooltip=f"Sector: {item['sector']}",
-        ).add_to(fg_sectores)
-    fg_sectores.add_to(m)
-
-    pts_con_json = json.dumps(_df_a_compact_list(df_con_sector), ensure_ascii=False)
-    pts_sin_json = json.dumps(_df_a_compact_list(df_sin_sector), ensure_ascii=False)
-
-    map_var = m.get_name()
-    fg_sec_var = fg_sectores.get_name()
-    t_osm_var = tile_osm.get_name()
-    t_dark_var = tile_dark.get_name()
-    t_sat_var = tile_sat.get_name()
-    t_light_var = tile_light.get_name()
-
-    panel_html = f"""
-    <div id="miaa-layer-toggle-btn" title="Capas y Mapa Base" onclick="miaaTogglePanel()" style="
-        position: fixed;
-        top: 12px;
-        right: 14px;
-        width: 38px;
-        height: 38px;
-        z-index: 10000;
-        background: #ffffff;
-        border: 1px solid #cbd5e1;
-        border-radius: 6px;
-        box-shadow: 0 3px 10px rgba(15, 23, 42, 0.22);
-        display: flex;
-        align-items: center;
-        justify-content: center;
-        cursor: pointer;
-    ">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
-            <polygon points="12,3 21,8 12,13 3,8" fill="#e2e8f0" stroke="#475569" stroke-width="1.6" stroke-linejoin="round"/>
-            <polyline points="3,12.5 12,17.5 21,12.5" fill="none" stroke="#475569" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-            <polyline points="3,17 12,22 21,17" fill="none" stroke="#334155" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-    </div>
-
-    <div id="miaa-layer-control" style="
-        position: fixed;
-        top: 56px;
-        right: 14px;
-        z-index: 9999;
-        display: none;
-        background: rgba(255, 255, 255, 0.97);
-        border: 1px solid #cbd5e1;
-        border-radius: 6px;
-        padding: 8px 12px;
-        box-shadow: 0 4px 14px rgba(15, 23, 42, 0.24);
-        font-family: 'Segoe UI', sans-serif;
-        font-size: 12px;
-        color: #1e293b;
-        min-width: 220px;
-    ">
-        <div style="font-weight: 700; margin-bottom: 4px; color: #0f172a;">Mapa Base</div>
-        <label style="display:block; margin-bottom:2px; cursor:pointer;">
-            <input type="radio" name="miaa_basemap" value="osm" checked onchange="miaaSwitchBase(this.value)"> OpenStreetMap
-        </label>
-        <label style="display:block; margin-bottom:2px; cursor:pointer;">
-            <input type="radio" name="miaa_basemap" value="dark" onchange="miaaSwitchBase(this.value)"> Modo Oscuro (CARTO)
-        </label>
-        <label style="display:block; margin-bottom:2px; cursor:pointer;">
-            <input type="radio" name="miaa_basemap" value="sat" onchange="miaaSwitchBase(this.value)"> Satélite con Calles
-        </label>
-        <label style="display:block; margin-bottom:7px; cursor:pointer;">
-            <input type="radio" name="miaa_basemap" value="light" onchange="miaaSwitchBase(this.value)"> Vista Clara
-        </label>
-
-        <div style="font-weight: 700; margin-bottom: 4px; border-top: 1px solid #e2e8f0; padding-top: 5px; color: #0f172a;">Capas</div>
-        <label style="display:block; margin-bottom:2px; cursor:pointer;">
-            <input type="checkbox" checked onchange="miaaToggleSec(this.checked)"> Polígonos Sectores (sectores_hidr)
-        </label>
-        <label style="display:block; margin-bottom:2px; cursor:pointer;">
-            <input type="checkbox" checked onchange="miaaTogglePts('con', this.checked)"> Usuarios con sector ({len(df_con_sector):,})
-        </label>
-        <label style="display:block; margin-bottom:2px; cursor:pointer;">
-            <input type="checkbox" checked onchange="miaaTogglePts('sin', this.checked)"> Usuarios sin sector ({len(df_sin_sector):,})
-        </label>
-    </div>
-
-    <canvas id="miaa-pts-canvas" style="
-        position: fixed;
-        top: 0;
-        left: 0;
-        width: 100%;
-        height: 100%;
-        pointer-events: none;
-        z-index: 450;
-    "></canvas>
-
-    <script>
-    (function() {{
-        var mapObj = {map_var};
-        var ptsCon = {pts_con_json};
-        var ptsSin = {pts_sin_json};
-        var showCon = true;
-        var showSin = true;
-        var canvas = document.getElementById("miaa-pts-canvas");
-        var ctx = canvas.getContext("2d");
-
-        window.miaaTogglePanel = function() {{
-            var panel = document.getElementById("miaa-layer-control");
-            if (!panel) return;
-            panel.style.display = (panel.style.display === "none" || panel.style.display === "") ? "block" : "none";
-        }};
-
-        function resizeAndRedraw() {{
-            var rect = canvas.getBoundingClientRect();
-            var dpr = window.devicePixelRatio || 1;
-            canvas.width = Math.max(1, Math.floor(rect.width * dpr));
-            canvas.height = Math.max(1, Math.floor(rect.height * dpr));
-            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-            drawPoints();
-        }}
-
-        function drawGroup(arr, fillColor, strokeColor, radius) {{
-            if (!arr || arr.length === 0) return;
-            var bounds = mapObj.getBounds();
-            var pad = 0.02;
-            var minLat = bounds.getSouth() - pad;
-            var maxLat = bounds.getNorth() + pad;
-            var minLng = bounds.getWest() - pad;
-            var maxLng = bounds.getEast() + pad;
-
-            ctx.fillStyle = fillColor;
-            ctx.strokeStyle = strokeColor;
-            ctx.lineWidth = 0.8;
-
-            for (var i = 0; i < arr.length; i++) {{
-                var p = arr[i];
-                var lat = p[0], lng = p[1];
-                if (lat < minLat || lat > maxLat || lng < minLng || lng > maxLng) continue;
-                var pt = mapObj.latLngToContainerPoint([lat, lng]);
-                ctx.beginPath();
-                ctx.arc(pt.x, pt.y, radius, 0, Math.PI * 2);
-                ctx.fill();
-                if (strokeColor) ctx.stroke();
-            }}
-        }}
-
-        function drawPoints() {{
-            var rect = canvas.getBoundingClientRect();
-            ctx.clearRect(0, 0, rect.width, rect.height);
-            var z = mapObj.getZoom();
-            var rCon = z >= 15 ? 4.2 : (z >= 13 ? 3.0 : 2.0);
-            var rSin = z >= 15 ? 5.2 : (z >= 13 ? 4.0 : 3.0);
-
-            if (showCon) {{
-                drawGroup(ptsCon, "rgba(16, 185, 129, 0.85)", "rgba(6, 95, 70, 0.7)", rCon);
-            }}
-            if (showSin) {{
-                drawGroup(ptsSin, "rgba(225, 29, 72, 0.95)", "rgba(255, 255, 255, 0.9)", rSin);
-            }}
-        }}
-
-        mapObj.on("moveend zoomend viewreset resize", drawPoints);
-        window.addEventListener("resize", resizeAndRedraw);
-        setTimeout(resizeAndRedraw, 120);
-
-        window.miaaSwitchBase = function(mode) {{
-            var bases = {{
-                "osm": {t_osm_var},
-                "dark": {t_dark_var},
-                "sat": {t_sat_var},
-                "light": {t_light_var}
-            }};
-            Object.keys(bases).forEach(function(k) {{
-                if (mapObj.hasLayer(bases[k])) {{
-                    mapObj.removeLayer(bases[k]);
-                }}
-            }});
-            if (bases[mode] && !mapObj.hasLayer(bases[mode])) {{
-                bases[mode].addTo(mapObj);
-            }}
-        }};
-
-        window.miaaToggleSec = function(visible) {{
-            var grp = {fg_sec_var};
-            if (!grp) return;
-            if (visible) {{
-                if (!mapObj.hasLayer(grp)) mapObj.addLayer(grp);
-            }} else {{
-                if (mapObj.hasLayer(grp)) mapObj.removeLayer(grp);
-            }}
-        }};
-
-        window.miaaTogglePts = function(layerKey, visible) {{
-            if (layerKey === "con") showCon = visible;
-            if (layerKey === "sin") showSin = visible;
-            drawPoints();
-        }};
-    }})();
-    </script>
-    """
-    m.get_root().html.add_child(folium.Element(panel_html))
-    return m.get_root().render()
+def _df_a_records_ligeros(df: pd.DataFrame) -> list[dict]:
+    return df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
 
 
 @st.fragment
@@ -863,27 +539,45 @@ def render_visor_interactivo(
     sectores_data: list[dict],
     total_bd: int,
 ):
-    c_busqueda, c_sector = st.columns([4, 3])
+    c_filtro, c_slider, c_capas_btn = st.columns([4, 2, 1], vertical_alignment="center")
 
-    with c_busqueda:
+    with c_filtro:
         busqueda = st.text_input(
             "Buscar por cliente o predio_viv",
             placeholder="Buscar cliente o predio_viv...",
             label_visibility="collapsed",
         ).strip()
 
+    with c_slider:
+        radio_punto = st.slider(
+            "Radio (m)",
+            min_value=2,
+            max_value=25,
+            value=5,
+            label_visibility="collapsed",
+        )
+
+    with c_capas_btn:
+        with st.popover("🗂️ Capas", use_container_width=True):
+            estilo_mapa = st.radio(
+                "Mapa base",
+                options=["Mapa Claro", "Mapa Negro"],
+                index=0,
+            )
+            st.divider()
+            mostrar_sectores = st.checkbox("Sectores hidráulicos (contorno)", value=True)
+            mostrar_con_sector = st.checkbox("Usuarios con sector", value=True)
+            mostrar_sin_sector = st.checkbox("Usuarios sin sector", value=True)
+
     sectores_disponibles = sorted(
         {_limpiar_sector(item["sector"]) for item in sectores_data}
         | {_limpiar_sector(x) for x in df_base["sector"].dropna().unique().tolist()}
     )
-
-    with c_sector:
-        sector_seleccionado = st.selectbox(
-            "Filtrar por sector",
-            options=["Todos los sectores"] + sectores_disponibles,
-            index=0,
-            label_visibility="collapsed",
-        )
+    sector_seleccionado = st.selectbox(
+        "Filtrar por sector",
+        options=["Todos los sectores"] + sectores_disponibles,
+        index=0,
+    )
 
     if sector_seleccionado != "Todos los sectores":
         poligonos_visibles = [
@@ -904,36 +598,125 @@ def render_visor_interactivo(
     else:
         df_filtrado = df_sect[["cliente", "predio_viv", "sector", "lon", "lat"]]
 
-    df_con_sector = df_filtrado[df_filtrado["sector"] != "Sin sector"]
-    df_sin_sector = df_filtrado[df_filtrado["sector"] == "Sin sector"]
+    df_con_sector = df_filtrado[df_filtrado["sector"] != "Sin sector"] if mostrar_con_sector else df_filtrado.iloc[0:0]
+    df_sin_sector = df_filtrado[df_filtrado["sector"] == "Sin sector"] if mostrar_sin_sector else df_filtrado.iloc[0:0]
+
+    puntos_visibles_total = len(df_con_sector) + len(df_sin_sector)
     sin_sector_global = int((df_base["sector"] == "Sin sector").sum()) if not df_base.empty else 0
+    poligonos_visibles_count = len(poligonos_visibles) if mostrar_sectores else 0
 
     _render_kpi_cards(
         total_bd=total_bd,
-        total_cargados=len(df_base),
-        poligonos_visibles=len(poligonos_visibles),
-        sin_sector_count=sin_sector_global,
+        puntos_visibles_total=puntos_visibles_total,
+        poligonos_visibles_count=poligonos_visibles_count,
+        sin_sector_global=sin_sector_global,
     )
 
-    if not df_filtrado.empty:
-        lat_centro = float(df_filtrado["lat"].mean())
-        lon_centro = float(df_filtrado["lon"].mean())
-        zoom_nivel = 15 if busqueda else (13 if sector_seleccionado != "Todos los sectores" else 12)
+    if puntos_visibles_total == 0 and (not mostrar_sectores or not poligonos_visibles):
+        st.warning("No hay capas o registros visibles con los filtros actuales.")
+        return
+
+    df_para_centro = pd.concat([df_con_sector, df_sin_sector], ignore_index=True)
+    if not df_para_centro.empty:
+        lat_centro = float(df_para_centro["lat"].mean())
+        lon_centro = float(df_para_centro["lon"].mean())
+        zoom_nivel = 15.0 if busqueda else (12.5 if (mostrar_sin_sector and not mostrar_con_sector) else 11.5)
     else:
         lat_centro = 21.8853
         lon_centro = -102.2916
-        zoom_nivel = 12
+        zoom_nivel = 11.5
 
-    html_mapa = _construir_html_mapa_canvas(
-        df_con_sector=df_con_sector,
-        df_sin_sector=df_sin_sector,
-        poligonos_visibles=poligonos_visibles,
-        lat_centro=lat_centro,
-        lon_centro=lon_centro,
-        zoom_nivel=zoom_nivel,
+    view_state = pdk.ViewState(
+        latitude=lat_centro,
+        longitude=lon_centro,
+        zoom=zoom_nivel,
+        pitch=0,
     )
 
-    components.html(html_mapa, height=700, scrolling=False)
+    es_mapa_negro = estilo_mapa == "Mapa Negro"
+    map_style_url = (
+        "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
+        if es_mapa_negro
+        else "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
+    )
+
+    color_borde_sector = [0, 229, 255, 220] if es_mapa_negro else [0, 119, 182, 220]
+    color_borde_punto = [255, 255, 255, 200] if es_mapa_negro else [15, 23, 42, 160]
+
+    layers = []
+
+    if mostrar_sectores and poligonos_visibles:
+        capa_sectores = pdk.Layer(
+            "PolygonLayer",
+            data=poligonos_visibles,
+            get_polygon="polygon",
+            get_line_color=color_borde_sector,
+            line_width_min_pixels=1.5,
+            stroked=True,
+            filled=False,
+            extruded=False,
+            pickable=True,
+            auto_highlight=True,
+            highlight_color=[195, 0, 255, 85],
+        )
+        layers.append(capa_sectores)
+
+    if mostrar_con_sector and not df_con_sector.empty:
+        capa_con_sector = pdk.Layer(
+            "ScatterplotLayer",
+            data=_df_a_records_ligeros(df_con_sector),
+            get_position=["lon", "lat"],
+            get_fill_color=[0, 200, 100, 190] if not es_mapa_negro else [0, 255, 136, 185],
+            get_line_color=color_borde_punto,
+            get_radius=radio_punto,
+            radius_min_pixels=2,
+            radius_max_pixels=14,
+            pickable=True,
+            auto_highlight=True,
+            highlight_color=[255, 215, 0, 255],
+        )
+        layers.append(capa_con_sector)
+
+    if mostrar_sin_sector and not df_sin_sector.empty:
+        capa_sin_sector = pdk.Layer(
+            "ScatterplotLayer",
+            data=_df_a_records_ligeros(df_sin_sector),
+            get_position=["lon", "lat"],
+            get_fill_color=[225, 29, 72, 230],
+            get_line_color=[255, 255, 255, 230],
+            get_radius=radio_punto + 1,
+            radius_min_pixels=3,
+            radius_max_pixels=16,
+            pickable=True,
+            auto_highlight=True,
+            highlight_color=[255, 215, 0, 255],
+        )
+        layers.append(capa_sin_sector)
+
+    tooltip = {
+        "html": (
+            "<div style='font-family: Segoe UI, sans-serif; padding: 6px;'>"
+            "<b style='color: #00d4ff;'>sector:</b> {sector}<br/>"
+            "<b style='color: #00ff88;'>cliente:</b> {cliente}<br/>"
+            "<b style='color: #ffd700;'>predio_viv:</b> {predio_viv}"
+            "</div>"
+        ),
+        "style": {
+            "backgroundColor": "#081421",
+            "color": "#ffffff",
+            "border": "1px solid #00d4ff",
+            "borderRadius": "6px",
+        },
+    }
+
+    deck = pdk.Deck(
+        layers=layers,
+        initial_view_state=view_state,
+        map_style=map_style_url,
+        tooltip=tooltip,
+    )
+
+    st.pydeck_chart(deck, use_container_width=True, height=700)
 
     df_sin_sec_tabla = df_base[df_base["sector"] == "Sin sector"][
         ["cliente", "predio_viv", "sector", "lon", "lat"]
@@ -952,16 +735,16 @@ def render_visor_interactivo(
 
 
 # ==============================================================================
-# SECCIÓN 8: Encabezado MIAA, Sidebar, ejecución y renderizado principal
-# Sirve para mostrar el encabezado institucional con fecha actual, el logo de
-# MIAA en la barra lateral, los controles de carga y sincronización, y el mapa.
+# SECCIÓN 8: Encabezado con Logo MIAA, Sidebar, ejecución y renderizado principal
+# Sirve para mostrar el logotipo institucional de MIAA, gestionar los controles
+# laterales (volumen de consulta, sincronizar sector_hidr en PostgreSQL y recargar)
+# y dibujar el visor interactivo.
 # ==============================================================================
-fecha_actual_mx = datetime.now(ZoneInfo("America/Mexico_City")).strftime("%d/%m/%Y")
-
-st.markdown(
-    f'<div class="miaa-header-bar"><div class="miaa-header-title">Mapa de Usuarios y Sectores — MIAA</div><div class="miaa-header-date">Actualizado al: {fecha_actual_mx}</div></div>',
-    unsafe_allow_html=True,
-)
+col_logo, col_titulo = st.columns([1, 6], vertical_alignment="center")
+with col_logo:
+    st.image(LOGO_MIAA_URL, width=150)
+with col_titulo:
+    st.title("Mapa de Usuarios y Sectores — MIAA")
 
 if "forzar_bd" not in st.session_state:
     st.session_state.forzar_bd = False
