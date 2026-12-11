@@ -6,6 +6,8 @@ import numpy as np
 import pandas as pd
 import pydeck as pdk
 import streamlit as st
+from shapely.geometry import Point, Polygon, shape
+from shapely.strtree import STRtree
 from sqlalchemy import create_engine, text
 
 st.set_page_config(
@@ -63,227 +65,16 @@ def get_engine():
     )
 
 
-def sincronizar_sector_hidr_en_postgres(batch_size: int = 50_000) -> int:
-    """Cruza espacialmente usuarios_miaa.geom con sectores_hidr.geom y guarda el sector en sector_hidr."""
-    engine = get_engine()
-
-    prep_sql = text(
-        """
-        ALTER TABLE "Usuarios"."usuarios_miaa"
-        ADD COLUMN IF NOT EXISTS "sector_hidr" TEXT;
-
-        CREATE INDEX IF NOT EXISTS idx_usuarios_miaa_geom_gist
-            ON "Usuarios"."usuarios_miaa" USING GIST (geom);
-
-        CREATE INDEX IF NOT EXISTS idx_sectores_hidr_geom_gist
-            ON "Sectorizacion"."sectores_hidr" USING GIST (geom);
-
-        CREATE INDEX IF NOT EXISTS idx_usuarios_miaa_cliente
-            ON "Usuarios"."usuarios_miaa" (cliente);
-
-        ANALYZE "Usuarios"."usuarios_miaa";
-        ANALYZE "Sectorizacion"."sectores_hidr";
-        """
-    )
-
-    reset_sql = text(
-        """
-        UPDATE "Usuarios"."usuarios_miaa"
-        SET "sector_hidr" = NULL
-        WHERE geom IS NOT NULL;
-        """
-    )
-
-    batch_sql = text(
-        """
-        WITH sectores_prep AS MATERIALIZED (
-            SELECT
-                BTRIM(sector::text) AS nombre_sector,
-                ST_Transform(
-                    ST_Force2D(
-                        CASE
-                            WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
-                            ELSE geom
-                        END
-                    ),
-                    4326
-                ) AS geom_4326
-            FROM "Sectorizacion"."sectores_hidr"
-            WHERE geom IS NOT NULL
-              AND sector IS NOT NULL
-              AND BTRIM(sector::text) <> ''
-        ),
-        lote_usuarios AS (
-            SELECT
-                ctid,
-                ST_Transform(
-                    ST_Force2D(
-                        CASE
-                            WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
-                            ELSE geom
-                        END
-                    ),
-                    4326
-                ) AS geom_4326
-            FROM "Usuarios"."usuarios_miaa"
-            WHERE geom IS NOT NULL
-              AND "sector_hidr" IS NULL
-            LIMIT :batch_size
-        ),
-        asignacion AS (
-            SELECT
-                lu.ctid,
-                COALESCE(sub.nombre_sector, 'Sin sector') AS nombre_sector
-            FROM lote_usuarios AS lu
-            LEFT JOIN LATERAL (
-                SELECT sp.nombre_sector
-                FROM sectores_prep AS sp
-                WHERE sp.geom_4326 IS NOT NULL
-                  AND lu.geom_4326 IS NOT NULL
-                  AND ST_Intersects(sp.geom_4326, lu.geom_4326)
-                LIMIT 1
-            ) AS sub ON TRUE
-        )
-        UPDATE "Usuarios"."usuarios_miaa" AS u
-        SET "sector_hidr" = a.nombre_sector
-        FROM asignacion AS a
-        WHERE u.ctid = a.ctid;
-        """
-    )
-
-    with engine.begin() as conn:
-        conn.execute(prep_sql)
-        conn.execute(reset_sql)
-
-    total_actualizados = 0
-    while True:
-        with engine.begin() as conn:
-            res = conn.execute(batch_sql, {"batch_size": batch_size})
-            filas = res.rowcount or 0
-        if filas == 0:
-            break
-        total_actualizados += filas
-
-    return total_actualizados
-
-
 def _ruta_cache_usuarios(limite: int | None) -> Path:
     sufijo = f"limit_{limite}" if limite else "all"
-    return CACHE_DIR / f"usuarios_miaa_{sufijo}.pkl.gz"
+    return CACHE_DIR / f"usuarios_con_sector_{sufijo}.pkl.gz"
 
 
 def _ruta_cache_sectores() -> Path:
-    return CACHE_DIR / "sectores_hidr.pkl.gz"
+    return CACHE_DIR / "sectores_hidr_4326.pkl.gz"
 
 
-@st.cache_data(ttl=86400, persist="disk", show_spinner="Consultando usuarios en PostgreSQL...")
-def cargar_usuarios(limite: int | None = None, forzar_bd: bool = False) -> pd.DataFrame:
-    cache_file = _ruta_cache_usuarios(limite)
-
-    if cache_file.exists() and not forzar_bd:
-        try:
-            with gzip.open(cache_file, "rb") as f:
-                df_cached = pickle.load(f)
-            if isinstance(df_cached, pd.DataFrame) and not df_cached.empty:
-                df_cached["sector"] = df_cached["sector"].map(_limpiar_sector)
-                return df_cached
-        except Exception:
-            pass
-
-    engine = get_engine()
-    limit_sql = f"LIMIT {int(limite)}" if limite else ""
-
-    # Cruza espacialmente usuarios_miaa con sectores_hidr y usa sector_hidr si ya está poblado
-    query = text(
-        f"""
-        WITH sectores_prep AS MATERIALIZED (
-            SELECT
-                BTRIM(sector::text) AS nombre_sector,
-                ST_Transform(
-                    ST_Force2D(
-                        CASE
-                            WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
-                            ELSE geom
-                        END
-                    ),
-                    4326
-                ) AS geom_4326
-            FROM "Sectorizacion"."sectores_hidr"
-            WHERE geom IS NOT NULL
-              AND sector IS NOT NULL
-              AND BTRIM(sector::text) <> ''
-        ),
-        u_base AS (
-            SELECT
-                cliente::text AS cliente,
-                predio_viv::text AS predio_viv,
-                NULLIF(BTRIM("sector_hidr"::text), '') AS sector_guardado,
-                ST_Transform(
-                    ST_Force2D(
-                        CASE
-                            WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
-                            ELSE geom
-                        END
-                    ),
-                    4326
-                ) AS geom_4326
-            FROM "Usuarios"."usuarios_miaa"
-            WHERE geom IS NOT NULL
-            {limit_sql}
-        ),
-        coords AS (
-            SELECT
-                ub.cliente,
-                ub.predio_viv,
-                COALESCE(ub.sector_guardado, sub.nombre_sector, 'Sin sector') AS sector,
-                ROUND(ST_X(ub.geom_4326)::numeric, 5) AS lon,
-                ROUND(ST_Y(ub.geom_4326)::numeric, 5) AS lat
-            FROM u_base AS ub
-            LEFT JOIN LATERAL (
-                SELECT sp.nombre_sector
-                FROM sectores_prep AS sp
-                WHERE ub.sector_guardado IS NULL
-                  AND sp.geom_4326 IS NOT NULL
-                  AND ub.geom_4326 IS NOT NULL
-                  AND ST_Intersects(sp.geom_4326, ub.geom_4326)
-                LIMIT 1
-            ) AS sub ON TRUE
-            WHERE ub.geom_4326 IS NOT NULL
-        )
-        SELECT cliente, predio_viv, sector, lon, lat
-        FROM coords
-        WHERE lon BETWEEN -103.0 AND -101.5
-          AND lat BETWEEN 21.5 AND 22.5;
-        """
-    )
-
-    chunks = []
-    with engine.connect() as conn:
-        for chunk in pd.read_sql(query, conn, chunksize=150_000):
-            chunks.append(chunk)
-
-    if not chunks:
-        return pd.DataFrame(columns=["cliente", "predio_viv", "sector", "lon", "lat"])
-
-    df = pd.concat(chunks, ignore_index=True)
-    df["lon"] = pd.to_numeric(df["lon"], errors="coerce").astype(np.float32)
-    df["lat"] = pd.to_numeric(df["lat"], errors="coerce").astype(np.float32)
-    df = df.dropna(subset=["lon", "lat"]).reset_index(drop=True)
-
-    df["cliente"] = df["cliente"].fillna("Sin dato").str.strip()
-    df["predio_viv"] = df["predio_viv"].fillna("S/D").str.strip()
-    df["sector"] = df["sector"].map(_limpiar_sector)
-
-    try:
-        with gzip.open(cache_file, "wb", compresslevel=3) as f:
-            pickle.dump(df, f, protocol=pickle.HIGHEST_PROTOCOL)
-    except Exception:
-        pass
-
-    return df
-
-
-@st.cache_data(ttl=86400, persist="disk", show_spinner="Consultando sectores hidráulicos...")
+@st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando sectores hidráulicos...")
 def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
     cache_file = _ruta_cache_sectores()
 
@@ -291,28 +82,24 @@ def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
         try:
             with gzip.open(cache_file, "rb") as f:
                 data_cached = pickle.load(f)
-            if isinstance(data_cached, list):
+            if isinstance(data_cached, list) and data_cached:
                 return data_cached
         except Exception:
             pass
 
     engine = get_engine()
-
     query = text(
         """
         SELECT
             BTRIM(sector::text) AS sector,
             ST_AsGeoJSON(
-                ST_Transform(
-                    ST_Force2D(
-                        CASE
-                            WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
-                            ELSE geom
-                        END
-                    ),
-                    4326
+                ST_Force2D(
+                    CASE
+                        WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
+                        ELSE geom
+                    END
                 ),
-                5
+                6
             ) AS geojson
         FROM "Sectorizacion"."sectores_hidr"
         WHERE geom IS NOT NULL
@@ -355,6 +142,182 @@ def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
         pass
 
     return features
+
+
+def asignar_sectores_shapely(df: pd.DataFrame, sectores_data: list[dict]) -> pd.DataFrame:
+    """Cruza espacialmente cada punto (lon, lat) con los polígonos de sectores_hidr en EPSG:4326."""
+    if df.empty or not sectores_data:
+        df["sector"] = "Sin sector"
+        return df
+
+    geoms = []
+    nombres = []
+    for item in sectores_data:
+        try:
+            poly = Polygon(item["polygon"][0]) if isinstance(item["polygon"][0][0][0], (int, float)) else shape(
+                {"type": "Polygon", "coordinates": item["polygon"]}
+            )
+            if not poly.is_valid:
+                poly = poly.buffer(0)
+            if not poly.is_empty:
+                geoms.append(poly)
+                nombres.append(item["sector"])
+        except Exception:
+            continue
+
+    if not geoms:
+        df["sector"] = "Sin sector"
+        return df
+
+    tree = STRtree(geoms)
+    lons = df["lon"].to_numpy(dtype=np.float64)
+    lats = df["lat"].to_numpy(dtype=np.float64)
+    asignados = ["Sin sector"] * len(df)
+
+    for idx, (x, y) in enumerate(zip(lons, lats)):
+        pt = Point(float(x), float(y))
+        candidatos = tree.query(pt)
+        for cand in candidatos:
+            poly = geoms[cand] if isinstance(cand, (int, np.integer)) else cand
+            if poly.covers(pt) or poly.intersects(pt):
+                asignados[idx] = nombres[geoms.index(poly)] if not isinstance(cand, (int, np.integer)) else nombres[int(cand)]
+                break
+
+    df["sector"] = asignados
+    return df
+
+
+@st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando usuarios y cruzando sectores...")
+def cargar_usuarios(
+    limite: int | None = None,
+    forzar_bd: bool = False,
+    sectores_data: list[dict] | None = None,
+) -> pd.DataFrame:
+    cache_file = _ruta_cache_usuarios(limite)
+
+    if cache_file.exists() and not forzar_bd:
+        try:
+            with gzip.open(cache_file, "rb") as f:
+                df_cached = pickle.load(f)
+            if isinstance(df_cached, pd.DataFrame) and not df_cached.empty:
+                df_cached["sector"] = df_cached["sector"].map(_limpiar_sector)
+                return df_cached
+        except Exception:
+            pass
+
+    engine = get_engine()
+    limit_sql = f"LIMIT {int(limite)}" if limite else ""
+
+    query = text(
+        f"""
+        WITH coords AS (
+            SELECT
+                cliente::text AS cliente,
+                predio_viv::text AS predio_viv,
+                ROUND(
+                    ST_X(
+                        ST_Transform(
+                            ST_Force2D(
+                                CASE
+                                    WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
+                                    ELSE geom
+                                END
+                            ),
+                            4326
+                        )
+                    )::numeric,
+                    6
+                ) AS lon,
+                ROUND(
+                    ST_Y(
+                        ST_Transform(
+                            ST_Force2D(
+                                CASE
+                                    WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
+                                    ELSE geom
+                                END
+                            ),
+                            4326
+                        )
+                    )::numeric,
+                    6
+                ) AS lat
+            FROM "Usuarios"."usuarios_miaa"
+            WHERE geom IS NOT NULL
+            {limit_sql}
+        )
+        SELECT cliente, predio_viv, lon, lat
+        FROM coords
+        WHERE lon BETWEEN -103.0 AND -101.5
+          AND lat BETWEEN 21.5 AND 22.5;
+        """
+    )
+
+    chunks = []
+    with engine.connect() as conn:
+        for chunk in pd.read_sql(query, conn, chunksize=150_000):
+            chunks.append(chunk)
+
+    if not chunks:
+        return pd.DataFrame(columns=["cliente", "predio_viv", "sector", "lon", "lat"])
+
+    df = pd.concat(chunks, ignore_index=True)
+    df["lon"] = pd.to_numeric(df["lon"], errors="coerce").astype(np.float32)
+    df["lat"] = pd.to_numeric(df["lat"], errors="coerce").astype(np.float32)
+    df = df.dropna(subset=["lon", "lat"]).reset_index(drop=True)
+
+    df["cliente"] = df["cliente"].fillna("Sin dato").str.strip()
+    df["predio_viv"] = df["predio_viv"].fillna("S/D").str.strip()
+
+    if sectores_data is None:
+        sectores_data = cargar_sectores(forzar_bd=forzar_bd)
+
+    df = asignar_sectores_shapely(df, sectores_data)
+
+    try:
+        with gzip.open(cache_file, "wb", compresslevel=3) as f:
+            pickle.dump(df, f, protocol=pickle.HIGHEST_PROTOCOL)
+    except Exception:
+        pass
+
+    return df
+
+
+def guardar_sectores_en_postgres(df_con_sector: pd.DataFrame) -> int:
+    """Escribe el sector calculado en la columna sector_hidr de usuarios_miaa por cliente."""
+    if df_con_sector.empty:
+        return 0
+
+    engine = get_engine()
+    validos = df_con_sector[df_con_sector["sector"] != "Sin sector"][["cliente", "sector"]].drop_duplicates(subset=["cliente"])
+    if validos.empty:
+        return 0
+
+    with engine.begin() as conn:
+        conn.execute(
+            text(
+                """
+                ALTER TABLE "Usuarios"."usuarios_miaa"
+                ADD COLUMN IF NOT EXISTS "sector_hidr" TEXT;
+                """
+            )
+        )
+
+        # Actualización por lotes desde valores calculados
+        records = [{"cliente": str(r.cliente), "sector": str(r.sector)} for r in validos.itertuples(index=False)]
+        total = 0
+        stmt = text(
+            """
+            UPDATE "Usuarios"."usuarios_miaa"
+            SET "sector_hidr" = :sector
+            WHERE cliente::text = :cliente;
+            """
+        )
+        for i in range(0, len(records), 5000):
+            res = conn.execute(stmt, records[i : i + 5000])
+            total += res.rowcount or 0
+
+    return total
 
 
 def _df_a_records_ligeros(df: pd.DataFrame) -> list[dict]:
@@ -523,19 +486,20 @@ with st.sidebar:
     }
 
     if st.button("🔄 Sincronizar desde PostgreSQL"):
-        with st.spinner("Actualizando sector_hidr por cruce espacial en PostgreSQL..."):
-            actualizados = sincronizar_sector_hidr_en_postgres(batch_size=50_000)
         st.session_state.forzar_bd = True
         st.cache_data.clear()
-        st.toast(f"Sincronizados {actualizados:,} registros en sector_hidr")
         st.rerun()
 
     if st.button("Limpiar caché y recargar"):
         st.cache_data.clear()
         st.rerun()
 
-df_usuarios = cargar_usuarios(limite=limites[opcion_carga], forzar_bd=st.session_state.forzar_bd)
 sectores_data = cargar_sectores(forzar_bd=st.session_state.forzar_bd)
+df_usuarios = cargar_usuarios(
+    limite=limites[opcion_carga],
+    forzar_bd=st.session_state.forzar_bd,
+    sectores_data=sectores_data,
+)
 
 if st.session_state.forzar_bd:
     st.session_state.forzar_bd = False
