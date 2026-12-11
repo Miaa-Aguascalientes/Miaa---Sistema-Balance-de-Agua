@@ -533,7 +533,6 @@ def _df_a_records_ligeros(df: pd.DataFrame, conteo_por_sector: dict[str, int]) -
     records = df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
     for r in records:
         r["usuarios_sector"] = f"{int(conteo_por_sector.get(r['sector'], 0)):,}"
-        r["es_usuario"] = "1"
     return records
 
 
@@ -572,9 +571,8 @@ def render_visor_interactivo(
             "sector": item["sector"],
             "polygon": item["polygon"],
             "usuarios_sector": f"{int(conteo_por_sector.get(item['sector'], 0)):,}",
-            "cliente": "",
-            "predio_viv": "",
-            "es_usuario": "",
+            "cliente": "—",
+            "predio_viv": "—",
         }
         for item in poligonos_visibles
     ]
@@ -672,11 +670,9 @@ def render_visor_interactivo(
         "html": (
             "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.45;'>"
             "<b style='color: #00d4ff;'>sector:</b> {sector}<br/>"
-            "<b style='color: #38bdf8;'>usuarios_sector:</b> {usuarios_sector}"
-            "{% if es_usuario %}"
-            "<br/><b style='color: #00ff88;'>cliente:</b> {cliente}"
-            "<br/><b style='color: #ffd700;'>predio_viv:</b> {predio_viv}"
-            "{% endif %}"
+            "<b style='color: #38bdf8;'>usuarios_sector:</b> {usuarios_sector}<br/>"
+            "<b style='color: #00ff88;'>cliente:</b> {cliente}<br/>"
+            "<b style='color: #ffd700;'>predio_viv:</b> {predio_viv}"
             "</div>"
         ),
         "style": {
