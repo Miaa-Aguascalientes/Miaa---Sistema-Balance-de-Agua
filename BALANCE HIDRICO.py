@@ -1,18 +1,20 @@
 # ==============================================================================
 # SECCIÓN 1: Imports, configuración de página (tema claro y favicon), CSS y caché
 # Sirve para inicializar dependencias, configurar favicon y ancho completo, aplicar
-# el diseño claro tipo MIAA y preparar la carpeta de caché en disco.
+# el diseño claro tipo MIAA y preparar .cache_miaa.
 # ==============================================================================
 import gzip
+import hashlib
 import json
 import pickle
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
+import folium
 import numpy as np
 import pandas as pd
-import pydeck as pdk
 import streamlit as st
+import streamlit.components.v1 as components
 from shapely.geometry import Point, shape
 from shapely.strtree import STRtree
 from sqlalchemy import create_engine, text
@@ -81,50 +83,6 @@ st.markdown(
         font-size: 1.55rem !important;
         font-weight: 700 !important;
     }
-    /* Panel flotante superpuesto en la esquina superior izquierda del mapa */
-    .mapa-overlay-anchor {
-        position: relative;
-        z-index: 20;
-        height: 0px;
-        overflow: visible;
-    }
-    .mapa-overlay-box {
-        position: absolute;
-        top: 52px;
-        left: 14px;
-        width: 270px;
-        background: rgba(255, 255, 255, 0.96);
-        border: 1px solid #cbd5e1;
-        border-radius: 8px;
-        padding: 10px 12px 6px 12px;
-        box-shadow: 0 6px 18px rgba(15, 23, 42, 0.18);
-        font-size: 0.82rem;
-        color: #1e293b;
-        pointer-events: auto;
-    }
-    .mapa-overlay-section {
-        font-weight: 700;
-        color: #0f172a;
-        font-size: 0.78rem;
-        text-transform: uppercase;
-        letter-spacing: 0.02em;
-        margin: 4px 0 4px 0;
-        padding-bottom: 2px;
-        border-bottom: 1px solid #e2e8f0;
-    }
-    .mapa-overlay-box div[data-testid="stRadio"] > label,
-    .mapa-overlay-box div[data-testid="stCheckbox"] > label {
-        font-size: 0.80rem !important;
-        margin-bottom: 0.1rem !important;
-    }
-    .mapa-overlay-box div[data-testid="stRadio"] .st-c4,
-    .mapa-overlay-box div[data-testid="stRadio"] > div {
-        gap: 0.15rem !important;
-    }
-    .mapa-overlay-box div[data-testid="stCheckbox"] {
-        min-height: 1.5rem !important;
-        margin-bottom: 0.1rem !important;
-    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -135,10 +93,18 @@ CACHE_DIR.mkdir(exist_ok=True)
 
 
 # ==============================================================================
-# SECCIÓN 2: Limpieza de nombres de sector y conexión a PostgreSQL
-# Sirve para validar/limpiar los nombres de sector (evitando tuplas o cadenas
-# corruptas) y mantener un pool de conexión reutilizable hacia PostgreSQL.
+# SECCIÓN 2: Limpieza de nombres de sector, paleta de colores y conexión BD
+# Sirve para validar/limpiar nombres de sector, asignar un color distinto a cada
+# sector y mantener un pool de conexión reutilizable hacia PostgreSQL.
 # ==============================================================================
+PALETA_SECTORES = [
+    "#38bdf8", "#34d399", "#fbbf24", "#f472b6", "#a78bfa",
+    "#fb923c", "#2dd4bf", "#60a5fa", "#a3e635", "#f87171",
+    "#c084fc", "#4ade80", "#facc15", "#22d3ee", "#e879f9",
+    "#818cf8", "#f97316", "#14b8a6", "#84cc16", "#ec4899",
+]
+
+
 def _limpiar_sector(val: object) -> str:
     if val is None:
         return "Sin sector"
@@ -148,6 +114,12 @@ def _limpiar_sector(val: object) -> str:
     if s.startswith("(") or s.count(",") >= 3 or len(s) > 60:
         return "Sin sector"
     return s
+
+
+def _color_por_sector(nombre_sector: str) -> str:
+    digest = hashlib.md5(nombre_sector.encode("utf-8")).hexdigest()
+    idx = int(digest, 16) % len(PALETA_SECTORES)
+    return PALETA_SECTORES[idx]
 
 
 @st.cache_resource
@@ -214,8 +186,8 @@ def obtener_total_usuarios_bd(forzar_bd: bool = False) -> int:
 
 # ==============================================================================
 # SECCIÓN 4: Carga de sectores hidráulicos ("Sectorizacion"."sectores_hidr")
-# Sirve para extraer los polígonos de sectores en EPSG:4326 y convertirlos a
-# la estructura de geometrías que consume pydeck.PolygonLayer.
+# Sirve para extraer los polígonos de sectores en EPSG:4326 y asignarles un
+# color distinto para su visualización en el mapa.
 # ==============================================================================
 @st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando sectores hidráulicos...")
 def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
@@ -226,6 +198,8 @@ def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
             with gzip.open(cache_file, "rb") as f:
                 data_cached = pickle.load(f)
             if isinstance(data_cached, list) and data_cached:
+                for item in data_cached:
+                    item["color"] = _color_por_sector(item["sector"])
                 return data_cached
         except Exception:
             pass
@@ -275,11 +249,12 @@ def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
         if not coords:
             continue
 
+        color_hex = _color_por_sector(nombre_sector)
         if geom_type == "Polygon":
-            features.append({"sector": nombre_sector, "polygon": coords})
+            features.append({"sector": nombre_sector, "polygon": coords, "color": color_hex})
         elif geom_type == "MultiPolygon":
             for poly_coords in coords:
-                features.append({"sector": nombre_sector, "polygon": poly_coords})
+                features.append({"sector": nombre_sector, "polygon": poly_coords, "color": color_hex})
 
     try:
         with gzip.open(cache_file, "wb", compresslevel=3) as f:
@@ -484,24 +459,212 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
 
 
 # ==============================================================================
-# SECCIÓN 7: Panel flotante dentro del mapa, capas y visor Pydeck
-# Sirve para colocar el control flotante de Mapa Base y Capas del Mapa encima
-# del lienzo del mapa, renderizar las capas seleccionadas, mostrar KPIs y
-# listar/exportar los clientes sin sector.
+# SECCIÓN 7: Mapa interactivo con control interno de capas/mapa y sectores de color
+# Sirve para construir el mapa con el panel flotante interno (radios de mapa base
+# y checkboxes de capas), pintar cada sector de un color distinto, mostrar los
+# puntos con/sin sector y listar/exportar los clientes sin sector.
 # ==============================================================================
-def _df_a_records_ligeros(df: pd.DataFrame) -> list[dict]:
-    return df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
+def _geojson_polygon_a_latlon(coords: list) -> list[list[list[float]]]:
+    """Convierte coordenadas GeoJSON [lon, lat] a Folium [lat, lon] por anillo."""
+    rings_latlon = []
+    for ring in coords:
+        rings_latlon.append([[float(pt[1]), float(pt[0])] for pt in ring if len(pt) >= 2])
+    return rings_latlon
 
 
-def _resolver_estilo_mapa(estilo_seleccionado: str) -> tuple[str | None, bool]:
-    """Devuelve (map_style_url, es_oscuro) para pydeck."""
-    if estilo_seleccionado == "Modo Oscuro (CARTO)":
-        return "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json", True
-    if estilo_seleccionado == "Vista Clara":
-        return "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json", False
-    if estilo_seleccionado == "Satélite con Calles":
-        return "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json", False
-    return "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json", False
+def _construir_html_mapa_con_controles(
+    df_con_sector: pd.DataFrame,
+    df_sin_sector: pd.DataFrame,
+    poligonos_visibles: list[dict],
+    lat_centro: float,
+    lon_centro: float,
+    zoom_nivel: int,
+    max_puntos_render: int = 45_000,
+) -> str:
+    m = folium.Map(
+        location=[lat_centro, lon_centro],
+        zoom_start=zoom_nivel,
+        tiles=None,
+        control_scale=True,
+    )
+
+    tile_osm = folium.TileLayer(
+        tiles="https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png",
+        attr="OpenStreetMap",
+        name="OpenStreetMap",
+        overlay=False,
+        control=False,
+        show=True,
+    )
+    tile_dark = folium.TileLayer(
+        tiles="https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png",
+        attr="CARTO",
+        name="Modo Oscuro (CARTO)",
+        overlay=False,
+        control=False,
+        show=False,
+    )
+    tile_sat = folium.TileLayer(
+        tiles="https://mt1.google.com/vt/lyrs=y&x={x}&y={y}&z={z}",
+        attr="Google Satellite",
+        name="Satélite con Calles",
+        overlay=False,
+        control=False,
+        show=False,
+    )
+    tile_light = folium.TileLayer(
+        tiles="https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png",
+        attr="CARTO Light",
+        name="Vista Clara",
+        overlay=False,
+        control=False,
+        show=False,
+    )
+
+    tile_osm.add_to(m)
+    tile_dark.add_to(m)
+    tile_sat.add_to(m)
+    tile_light.add_to(m)
+
+    fg_sectores = folium.FeatureGroup(name="Polígonos Sectores (sectores_hidr)", show=True)
+    for item in poligonos_visibles:
+        color_fill = item.get("color") or _color_por_sector(item["sector"])
+        rings = _geojson_polygon_a_latlon(item["polygon"])
+        if not rings or not rings[0]:
+            continue
+        folium.Polygon(
+            locations=rings,
+            color="#1e293b",
+            weight=1.6,
+            opacity=0.85,
+            fill=True,
+            fill_color=color_fill,
+            fill_opacity=0.45,
+            tooltip=f"Sector: {item['sector']}",
+        ).add_to(fg_sectores)
+    fg_sectores.add_to(m)
+
+    fg_con = folium.FeatureGroup(name="Usuarios con sector", show=True)
+    if not df_con_sector.empty:
+        sub_con = df_con_sector.head(max_puntos_render)
+        for row in sub_con.itertuples(index=False):
+            folium.CircleMarker(
+                location=[float(row.lat), float(row.lon)],
+                radius=4,
+                color="#065f46",
+                weight=1,
+                fill=True,
+                fill_color="#10b981",
+                fill_opacity=0.85,
+                tooltip=f"sector: {row.sector} | cliente: {row.cliente} | predio_viv: {row.predio_viv}",
+            ).add_to(fg_con)
+    fg_con.add_to(m)
+
+    fg_sin = folium.FeatureGroup(name="Usuarios sin sector", show=True)
+    if not df_sin_sector.empty:
+        sub_sin = df_sin_sector.head(max_puntos_render)
+        for row in sub_sin.itertuples(index=False):
+            folium.CircleMarker(
+                location=[float(row.lat), float(row.lon)],
+                radius=5,
+                color="#ffffff",
+                weight=1.2,
+                fill=True,
+                fill_color="#e11d48",
+                fill_opacity=0.95,
+                tooltip=f"sector: {row.sector} | cliente: {row.cliente} | predio_viv: {row.predio_viv}",
+            ).add_to(fg_sin)
+    fg_sin.add_to(m)
+
+    map_var = m.get_name()
+    fg_sec_var = fg_sectores.get_name()
+    fg_con_var = fg_con.get_name()
+    fg_sin_var = fg_sin.get_name()
+    t_osm_var = tile_osm.get_name()
+    t_dark_var = tile_dark.get_name()
+    t_sat_var = tile_sat.get_name()
+    t_light_var = tile_light.get_name()
+
+    panel_html = f"""
+    <div id="miaa-layer-control" style="
+        position: fixed;
+        top: 64px;
+        left: 14px;
+        z-index: 9999;
+        background: rgba(255, 255, 255, 0.96);
+        border: 1px solid #cbd5e1;
+        border-radius: 6px;
+        padding: 8px 12px;
+        box-shadow: 0 3px 10px rgba(15, 23, 42, 0.22);
+        font-family: 'Segoe UI', sans-serif;
+        font-size: 12px;
+        color: #1e293b;
+        min-width: 205px;
+    ">
+        <div style="font-weight: 700; margin-bottom: 4px; color: #0f172a;">Mapa Base</div>
+        <label style="display:block; margin-bottom:2px; cursor:pointer;">
+            <input type="radio" name="miaa_basemap" value="osm" checked onchange="miaaSwitchBase(this.value)"> OpenStreetMap
+        </label>
+        <label style="display:block; margin-bottom:2px; cursor:pointer;">
+            <input type="radio" name="miaa_basemap" value="dark" onchange="miaaSwitchBase(this.value)"> Modo Oscuro (CARTO)
+        </label>
+        <label style="display:block; margin-bottom:2px; cursor:pointer;">
+            <input type="radio" name="miaa_basemap" value="sat" onchange="miaaSwitchBase(this.value)"> Satélite con Calles
+        </label>
+        <label style="display:block; margin-bottom:7px; cursor:pointer;">
+            <input type="radio" name="miaa_basemap" value="light" onchange="miaaSwitchBase(this.value)"> Vista Clara
+        </label>
+
+        <div style="font-weight: 700; margin-bottom: 4px; border-top: 1px solid #e2e8f0; padding-top: 5px; color: #0f172a;">Capas</div>
+        <label style="display:block; margin-bottom:2px; cursor:pointer;">
+            <input type="checkbox" checked onchange="miaaToggleLayer('sec', this.checked)"> Polígonos Sectores (sectores_hidr)
+        </label>
+        <label style="display:block; margin-bottom:2px; cursor:pointer;">
+            <input type="checkbox" checked onchange="miaaToggleLayer('con', this.checked)"> Usuarios con sector
+        </label>
+        <label style="display:block; margin-bottom:2px; cursor:pointer;">
+            <input type="checkbox" checked onchange="miaaToggleLayer('sin', this.checked)"> Usuarios sin sector
+        </label>
+    </div>
+
+    <script>
+    function miaaSwitchBase(mode) {{
+        var mapObj = {map_var};
+        var bases = {{
+            "osm": {t_osm_var},
+            "dark": {t_dark_var},
+            "sat": {t_sat_var},
+            "light": {t_light_var}
+        }};
+        Object.keys(bases).forEach(function(k) {{
+            if (mapObj.hasLayer(bases[k])) {{
+                mapObj.removeLayer(bases[k]);
+            }}
+        }});
+        if (bases[mode] && !mapObj.hasLayer(bases[mode])) {{
+            bases[mode].addTo(mapObj);
+        }}
+    }}
+
+    function miaaToggleLayer(layerKey, visible) {{
+        var mapObj = {map_var};
+        var groups = {{
+            "sec": {fg_sec_var},
+            "con": {fg_con_var},
+            "sin": {fg_sin_var}
+        }};
+        var grp = groups[layerKey];
+        if (!grp) return;
+        if (visible) {{
+            if (!mapObj.hasLayer(grp)) mapObj.addLayer(grp);
+        }} else {{
+            if (mapObj.hasLayer(grp)) mapObj.removeLayer(grp);
+        }}
+    }}
+    </script>
+    """
+    m.get_root().html.add_child(folium.Element(panel_html))
+    return m.get_root().render()
 
 
 @st.fragment
@@ -510,7 +673,7 @@ def render_visor_interactivo(
     sectores_data: list[dict],
     total_bd: int,
 ):
-    c_busqueda, c_sector, c_radio = st.columns([3, 3, 2])
+    c_busqueda, c_sector, c_max_pts = st.columns([3, 3, 2])
 
     with c_busqueda:
         busqueda = st.text_input(
@@ -532,34 +695,14 @@ def render_visor_interactivo(
             label_visibility="collapsed",
         )
 
-    with c_radio:
-        radio_punto = st.slider(
-            "Radio (m)",
-            min_value=2,
-            max_value=25,
-            value=5,
+    with c_max_pts:
+        max_pts_mapa = st.selectbox(
+            "Máx. marcadores en mapa",
+            options=[25_000, 50_000, 100_000],
+            index=1,
+            format_func=lambda v: f"Hasta {v:,} puntos",
             label_visibility="collapsed",
         )
-
-    # Ancla flotante para ubicar los controles de Mapa Base y Capas dentro del mapa
-    st.markdown('<div class="mapa-overlay-anchor"><div class="mapa-overlay-box">', unsafe_allow_html=True)
-    st.markdown('<div class="mapa-overlay-section">Mapa Base</div>', unsafe_allow_html=True)
-    estilo_mapa = st.radio(
-        "Estilo de mapa base",
-        options=[
-            "OpenStreetMap",
-            "Modo Oscuro (CARTO)",
-            "Satélite con Calles",
-            "Vista Clara",
-        ],
-        index=0,
-        label_visibility="collapsed",
-    )
-    st.markdown('<div class="mapa-overlay-section">Capas del Mapa</div>', unsafe_allow_html=True)
-    mostrar_sectores = st.checkbox("Polígonos Sectores (sectores_hidr)", value=True)
-    mostrar_con_sector = st.checkbox("Usuarios con sector", value=True)
-    mostrar_sin_sector = st.checkbox("Usuarios sin sector", value=True)
-    st.markdown("</div></div>", unsafe_allow_html=True)
 
     if sector_seleccionado != "Todos los sectores":
         poligonos_visibles = [
@@ -580,130 +723,36 @@ def render_visor_interactivo(
     else:
         df_filtrado = df_sect[["cliente", "predio_viv", "sector", "lon", "lat"]]
 
-    df_con_sector = (
-        df_filtrado[df_filtrado["sector"] != "Sin sector"]
-        if mostrar_con_sector
-        else df_filtrado.iloc[0:0]
-    )
-    df_sin_sector = (
-        df_filtrado[df_filtrado["sector"] == "Sin sector"]
-        if mostrar_sin_sector
-        else df_filtrado.iloc[0:0]
-    )
-
-    puntos_visibles_total = len(df_con_sector) + len(df_sin_sector)
+    df_con_sector = df_filtrado[df_filtrado["sector"] != "Sin sector"]
+    df_sin_sector = df_filtrado[df_filtrado["sector"] == "Sin sector"]
     sin_sector_global = int((df_base["sector"] == "Sin sector").sum()) if not df_base.empty else 0
 
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Total en BD (usuarios_miaa)", f"{total_bd:,}")
-    m2.metric("Puntos visibles en mapa", f"{puntos_visibles_total:,}")
-    m3.metric("Polígonos de sector", f"{len(poligonos_visibles) if mostrar_sectores else 0:,}")
-    m4.metric("Usuarios sin sector", f"{sin_sector_global:,}")
+    m2.metric("Total cargados", f"{len(df_base):,}")
+    m3.metric("Polígonos de sector", f"{len(poligonos_visibles):,}")
+    m4.metric("Sin sector", f"{sin_sector_global:,}")
 
-    if puntos_visibles_total == 0 and (not mostrar_sectores or not poligonos_visibles):
-        st.warning("No hay capas o registros visibles con los filtros actuales.")
-        return
-
-    df_para_centro = pd.concat([df_con_sector, df_sin_sector], ignore_index=True)
-    if not df_para_centro.empty:
-        lat_centro = float(df_para_centro["lat"].mean())
-        lon_centro = float(df_para_centro["lon"].mean())
-        zoom_nivel = 15.0 if busqueda else (12.5 if (mostrar_sin_sector and not mostrar_con_sector) else 11.5)
+    if not df_filtrado.empty:
+        lat_centro = float(df_filtrado["lat"].mean())
+        lon_centro = float(df_filtrado["lon"].mean())
+        zoom_nivel = 15 if busqueda else (13 if sector_seleccionado != "Todos los sectores" else 12)
     else:
         lat_centro = 21.8853
         lon_centro = -102.2916
-        zoom_nivel = 11.5
+        zoom_nivel = 12
 
-    view_state = pdk.ViewState(
-        latitude=lat_centro,
-        longitude=lon_centro,
-        zoom=zoom_nivel,
-        pitch=0,
+    html_mapa = _construir_html_mapa_con_controles(
+        df_con_sector=df_con_sector,
+        df_sin_sector=df_sin_sector,
+        poligonos_visibles=poligonos_visibles,
+        lat_centro=lat_centro,
+        lon_centro=lon_centro,
+        zoom_nivel=zoom_nivel,
+        max_puntos_render=int(max_pts_mapa),
     )
 
-    map_style_url, es_oscuro = _resolver_estilo_mapa(estilo_mapa)
-    color_borde_sector = [0, 229, 255, 220] if es_oscuro else [15, 76, 129, 220]
-    color_relleno_sector = [0, 212, 255, 35] if es_oscuro else [2, 132, 199, 32]
-    color_borde_punto = [255, 255, 255, 210] if es_oscuro else [15, 23, 42, 170]
-
-    layers = []
-
-    if mostrar_sectores and poligonos_visibles:
-        layers.append(
-            pdk.Layer(
-                "PolygonLayer",
-                data=poligonos_visibles,
-                get_polygon="polygon",
-                get_fill_color=color_relleno_sector,
-                get_line_color=color_borde_sector,
-                line_width_min_pixels=1.8,
-                stroked=True,
-                filled=True,
-                extruded=False,
-                pickable=True,
-                auto_highlight=True,
-                highlight_color=[195, 0, 255, 85],
-            )
-        )
-
-    if mostrar_con_sector and not df_con_sector.empty:
-        layers.append(
-            pdk.Layer(
-                "ScatterplotLayer",
-                data=_df_a_records_ligeros(df_con_sector),
-                get_position=["lon", "lat"],
-                get_fill_color=[0, 255, 136, 190] if es_oscuro else [16, 185, 129, 200],
-                get_line_color=color_borde_punto,
-                get_radius=radio_punto,
-                radius_min_pixels=2,
-                radius_max_pixels=14,
-                pickable=True,
-                auto_highlight=True,
-                highlight_color=[255, 215, 0, 255],
-            )
-        )
-
-    if mostrar_sin_sector and not df_sin_sector.empty:
-        layers.append(
-            pdk.Layer(
-                "ScatterplotLayer",
-                data=_df_a_records_ligeros(df_sin_sector),
-                get_position=["lon", "lat"],
-                get_fill_color=[225, 29, 72, 235],
-                get_line_color=[255, 255, 255, 235],
-                get_radius=radio_punto + 1,
-                radius_min_pixels=3,
-                radius_max_pixels=16,
-                pickable=True,
-                auto_highlight=True,
-                highlight_color=[255, 215, 0, 255],
-            )
-        )
-
-    tooltip = {
-        "html": (
-            "<div style='font-family: Segoe UI, sans-serif; padding: 6px;'>"
-            "<b style='color: #38bdf8;'>sector:</b> {sector}<br/>"
-            "<b style='color: #34d399;'>cliente:</b> {cliente}<br/>"
-            "<b style='color: #fbbf24;'>predio_viv:</b> {predio_viv}"
-            "</div>"
-        ),
-        "style": {
-            "backgroundColor": "#0f172a",
-            "color": "#ffffff",
-            "border": "1px solid #38bdf8",
-            "borderRadius": "6px",
-        },
-    }
-
-    deck = pdk.Deck(
-        layers=layers,
-        initial_view_state=view_state,
-        map_style=map_style_url,
-        tooltip=tooltip,
-    )
-
-    st.pydeck_chart(deck, use_container_width=True, height=700)
+    components.html(html_mapa, height=700, scrolling=False)
 
     df_sin_sec_tabla = df_base[df_base["sector"] == "Sin sector"][
         ["cliente", "predio_viv", "sector", "lon", "lat"]
