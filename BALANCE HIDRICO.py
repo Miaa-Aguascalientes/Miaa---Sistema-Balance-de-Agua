@@ -3,10 +3,12 @@
 # Sirve para inicializar dependencias, configurar el favicon y ancho completo,
 # aplicar el tema claro institucional con tarjetas KPI visuales y preparar caché.
 # ==============================================================================
+from datetime import datetime
 import gzip
 import json
 import pickle
 from pathlib import Path
+from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import pydeck as pdk
@@ -20,6 +22,7 @@ LOGO_MIAA_URL = (
     "38504978c8f77a4dac38ad476f74dbdee6af2cad/LogoMIAA.svg"
 )
 FAVICON_MIAA_URL = "https://www.miaa.mx/favicon.ico"
+TZ_CDMX = ZoneInfo("America/Mexico_City")
 
 st.set_page_config(
     page_title="Mapa de Usuarios y Sectores — MIAA",
@@ -101,6 +104,60 @@ st.markdown(
         color: #0077b6;
         line-height: 1.15;
     }
+    .console-header {
+        background-color: #0b1a29;
+        color: #e2e8f0;
+        border: 1px solid #1e3a5f;
+        border-bottom: none;
+        border-top-left-radius: 10px;
+        border-top-right-radius: 10px;
+        padding: 10px 14px;
+        font-family: Consolas, 'Courier New', monospace;
+        font-size: 0.82rem;
+        font-weight: 700;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+    }
+    .console-box {
+        background-color: #050a10;
+        color: #cbd5e1;
+        border: 1px solid #1e3a5f;
+        border-bottom-left-radius: 10px;
+        border-bottom-right-radius: 10px;
+        padding: 12px 14px;
+        height: 656px;
+        overflow-y: auto;
+        font-family: Consolas, 'Courier New', monospace;
+        font-size: 0.78rem;
+        line-height: 1.5;
+        box-shadow: inset 0 0 12px rgba(0, 0, 0, 0.45);
+    }
+    .log-line {
+        margin-bottom: 6px;
+        padding-bottom: 5px;
+        border-bottom: 1px solid rgba(148, 163, 184, 0.12);
+        word-break: break-word;
+    }
+    .log-time {
+        color: #64748b;
+    }
+    .log-tag-info {
+        color: #00d4ff;
+        font-weight: 700;
+    }
+    .log-tag-ok {
+        color: #00ff88;
+        font-weight: 700;
+    }
+    .log-tag-warn {
+        color: #ffd700;
+        font-weight: 700;
+    }
+    .log-tag-bd {
+        color: #38bdf8;
+        font-weight: 700;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -111,10 +168,36 @@ CACHE_DIR.mkdir(exist_ok=True)
 
 
 # ==============================================================================
-# SECCIÓN 2: Limpieza de nombres de sector y conexión a PostgreSQL
-# Sirve para validar/limpiar los nombres de sector (evitando tuplas o cadenas
-# corruptas) y mantener un pool de conexión reutilizable hacia PostgreSQL.
+# SECCIÓN 2: Consola de registros, limpieza de sectores y conexión a PostgreSQL
+# Sirve para registrar eventos con hora de CDMX, validar/limpiar los nombres de
+# sector y mantener un pool de conexión reutilizable hacia PostgreSQL.
 # ==============================================================================
+def _init_consola():
+    if "consola_logs" not in st.session_state:
+        ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
+        st.session_state.consola_logs = [
+            {
+                "hora": ahora,
+                "nivel": "INFO",
+                "mensaje": "Consola operativa inicializada (America/Mexico_City).",
+            }
+        ]
+
+
+def log_consola(mensaje: str, nivel: str = "INFO"):
+    _init_consola()
+    ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
+    ultimo = st.session_state.consola_logs[-1] if st.session_state.consola_logs else None
+    if ultimo and ultimo["nivel"] == nivel and ultimo["mensaje"] == mensaje:
+        ultimo["hora"] = ahora
+        return
+    st.session_state.consola_logs.append(
+        {"hora": ahora, "nivel": nivel, "mensaje": mensaje}
+    )
+    if len(st.session_state.consola_logs) > 250:
+        st.session_state.consola_logs = st.session_state.consola_logs[-250:]
+
+
 def _limpiar_sector(val: object) -> str:
     if val is None:
         return "Sin sector"
@@ -460,10 +543,10 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
 
 
 # ==============================================================================
-# SECCIÓN 7: Tarjetas KPI visuales y visor Pydeck con hover en todo el polígono
-# Sirve para mostrar los indicadores visuales, filtrar por sector, permitir que
-# el popup aparezca en cualquier punto interior o borde del polígono sin color
-# visible, dibujar puntos de tamaño 3 en Pydeck y exportar clientes sin sector.
+# SECCIÓN 7: Tarjetas KPI, mapa Pydeck y consola de registros a la derecha
+# Sirve para mostrar los indicadores visuales, filtrar por sector, dibujar el
+# mapa Pydeck con sectores sin color visible y puntos de tamaño 3 junto a la
+# consola de registros a la derecha, y exportar los clientes sin sector.
 # ==============================================================================
 def _render_kpi_cards(
     total_bd: int,
@@ -529,6 +612,51 @@ def _render_kpi_cards(
     st.markdown(html_kpis, unsafe_allow_html=True)
 
 
+def _render_consola_derecha():
+    _init_consola()
+    logs = st.session_state.consola_logs
+
+    st.markdown(
+        '<div class="console-header">'
+        '<span>🖥 CONSOLA DE REGISTROS</span>'
+        f'<span style="color:#00d4ff;">{len(logs)} eventos</span>'
+        "</div>",
+        unsafe_allow_html=True,
+    )
+
+    lineas_html = []
+    for item in reversed(logs):
+        nivel = item.get("nivel", "INFO")
+        if nivel == "OK":
+            tag_cls = "log-tag-ok"
+        elif nivel == "WARN":
+            tag_cls = "log-tag-warn"
+        elif nivel == "BD":
+            tag_cls = "log-tag-bd"
+        else:
+            tag_cls = "log-tag-info"
+
+        lineas_html.append(
+            f'<div class="log-line">'
+            f'<span class="log-time">[{item["hora"]}]</span> '
+            f'<span class="{tag_cls}">[{nivel}]</span> '
+            f'<span>{item["mensaje"]}</span>'
+            f"</div>"
+        )
+
+    st.markdown(
+        f'<div class="console-box">{"".join(lineas_html)}</div>',
+        unsafe_allow_html=True,
+    )
+
+    if st.button("🧹 Limpiar consola", use_container_width=True, key="btn_limpiar_consola"):
+        ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
+        st.session_state.consola_logs = [
+            {"hora": ahora, "nivel": "INFO", "mensaje": "Consola limpiada."}
+        ]
+        st.rerun()
+
+
 def _df_a_records_ligeros(df: pd.DataFrame, conteo_por_sector: dict[str, int]) -> list[dict]:
     records = df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
     for r in records:
@@ -542,6 +670,8 @@ def render_visor_interactivo(
     sectores_data: list[dict],
     total_bd: int,
 ):
+    _init_consola()
+
     sectores_disponibles = sorted(
         {_limpiar_sector(item["sector"]) for item in sectores_data}
         | {_limpiar_sector(x) for x in df_base["sector"].dropna().unique().tolist()}
@@ -582,6 +712,11 @@ def render_visor_interactivo(
     sin_sector_global = int((df_base["sector"] == "Sin sector").sum()) if not df_base.empty else 0
     poligonos_visibles_count = len(poligonos_con_info)
 
+    log_consola(
+        f"Filtro '{sector_seleccionado}' -> {puntos_visibles_total:,} puntos, {poligonos_visibles_count:,} sectores, {sin_sector_global:,} sin sector.",
+        "INFO",
+    )
+
     _render_kpi_cards(
         total_bd=total_bd,
         puntos_visibles_total=puntos_visibles_total,
@@ -589,104 +724,109 @@ def render_visor_interactivo(
         sin_sector_global=sin_sector_global,
     )
 
-    if puntos_visibles_total == 0 and not poligonos_con_info:
-        st.warning("No hay capas o registros visibles con los filtros actuales.")
-        return
+    col_mapa, col_consola = st.columns([2.4, 1], gap="medium")
 
-    if not df_filtrado.empty:
-        lat_centro = float(df_filtrado["lat"].mean())
-        lon_centro = float(df_filtrado["lon"].mean())
-        zoom_nivel = 12.5 if sector_seleccionado != "Todos los sectores" else 11.5
-    else:
-        lat_centro = 21.8853
-        lon_centro = -102.2916
-        zoom_nivel = 11.5
+    with col_mapa:
+        if puntos_visibles_total == 0 and not poligonos_con_info:
+            st.warning("No hay capas o registros visibles con los filtros actuales.")
+        else:
+            if not df_filtrado.empty:
+                lat_centro = float(df_filtrado["lat"].mean())
+                lon_centro = float(df_filtrado["lon"].mean())
+                zoom_nivel = 12.5 if sector_seleccionado != "Todos los sectores" else 11.5
+            else:
+                lat_centro = 21.8853
+                lon_centro = -102.2916
+                zoom_nivel = 11.5
 
-    view_state = pdk.ViewState(
-        latitude=lat_centro,
-        longitude=lon_centro,
-        zoom=zoom_nivel,
-        pitch=0,
-    )
+            view_state = pdk.ViewState(
+                latitude=lat_centro,
+                longitude=lon_centro,
+                zoom=zoom_nivel,
+                pitch=0,
+            )
 
-    map_style_url = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
-    color_borde_sector = [0, 119, 182, 220]
-    color_borde_punto = [15, 23, 42, 160]
+            map_style_url = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
+            color_borde_sector = [0, 119, 182, 220]
+            color_borde_punto = [15, 23, 42, 160]
 
-    layers = []
+            layers = []
 
-    if poligonos_con_info:
-        capa_sectores = pdk.Layer(
-            "PolygonLayer",
-            data=poligonos_con_info,
-            get_polygon="polygon",
-            get_fill_color=[0, 0, 0, 0],
-            get_line_color=color_borde_sector,
-            line_width_min_pixels=1.5,
-            stroked=True,
-            filled=True,
-            extruded=False,
-            pickable=True,
-            auto_highlight=True,
-            highlight_color=[0, 119, 182, 25],
-        )
-        layers.append(capa_sectores)
+            if poligonos_con_info:
+                capa_sectores = pdk.Layer(
+                    "PolygonLayer",
+                    data=poligonos_con_info,
+                    get_polygon="polygon",
+                    get_fill_color=[0, 0, 0, 0],
+                    get_line_color=color_borde_sector,
+                    line_width_min_pixels=1.5,
+                    stroked=True,
+                    filled=True,
+                    extruded=False,
+                    pickable=True,
+                    auto_highlight=True,
+                    highlight_color=[0, 119, 182, 25],
+                )
+                layers.append(capa_sectores)
 
-    if not df_con_sector.empty:
-        capa_con_sector = pdk.Layer(
-            "ScatterplotLayer",
-            data=_df_a_records_ligeros(df_con_sector, conteo_por_sector),
-            get_position=["lon", "lat"],
-            get_fill_color=[0, 200, 100, 190],
-            get_line_color=color_borde_punto,
-            get_radius=3,
-            radius_min_pixels=3,
-            radius_max_pixels=3,
-            pickable=True,
-            auto_highlight=True,
-            highlight_color=[255, 215, 0, 255],
-        )
-        layers.append(capa_con_sector)
+            if not df_con_sector.empty:
+                capa_con_sector = pdk.Layer(
+                    "ScatterplotLayer",
+                    data=_df_a_records_ligeros(df_con_sector, conteo_por_sector),
+                    get_position=["lon", "lat"],
+                    get_fill_color=[0, 200, 100, 190],
+                    get_line_color=color_borde_punto,
+                    get_radius=3,
+                    radius_min_pixels=3,
+                    radius_max_pixels=3,
+                    pickable=True,
+                    auto_highlight=True,
+                    highlight_color=[255, 215, 0, 255],
+                )
+                layers.append(capa_con_sector)
 
-    if not df_sin_sector.empty:
-        capa_sin_sector = pdk.Layer(
-            "ScatterplotLayer",
-            data=_df_a_records_ligeros(df_sin_sector, conteo_por_sector),
-            get_position=["lon", "lat"],
-            get_fill_color=[225, 29, 72, 230],
-            get_line_color=[255, 255, 255, 230],
-            get_radius=3,
-            radius_min_pixels=3,
-            radius_max_pixels=3,
-            pickable=True,
-            auto_highlight=True,
-            highlight_color=[255, 215, 0, 255],
-        )
-        layers.append(capa_sin_sector)
+            if not df_sin_sector.empty:
+                capa_sin_sector = pdk.Layer(
+                    "ScatterplotLayer",
+                    data=_df_a_records_ligeros(df_sin_sector, conteo_por_sector),
+                    get_position=["lon", "lat"],
+                    get_fill_color=[225, 29, 72, 230],
+                    get_line_color=[255, 255, 255, 230],
+                    get_radius=3,
+                    radius_min_pixels=3,
+                    radius_max_pixels=3,
+                    pickable=True,
+                    auto_highlight=True,
+                    highlight_color=[255, 215, 0, 255],
+                )
+                layers.append(capa_sin_sector)
 
-    tooltip = {
-        "html": (
-            "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.45;'>"
-            "<b style='color: #00d4ff;'>sector:</b> {sector}<br/>"
-            "<b style='color: #38bdf8;'>usuarios_sector:</b> {usuarios_sector}"
-            "</div>"
-        ),
-        "style": {
-            "backgroundColor": "#081421",
-            "color": "#ffffff",
-            "border": "1px solid #00d4ff",
-            "borderRadius": "6px",
-        },
-    }
+            tooltip = {
+                "html": (
+                    "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.45;'>"
+                    "<b style='color: #00d4ff;'>sector:</b> {sector}<br/>"
+                    "<b style='color: #38bdf8;'>usuarios_sector:</b> {usuarios_sector}"
+                    "</div>"
+                ),
+                "style": {
+                    "backgroundColor": "#081421",
+                    "color": "#ffffff",
+                    "border": "1px solid #00d4ff",
+                    "borderRadius": "6px",
+                },
+            }
 
-    deck = pdk.Deck(
-        layers=layers,
-        initial_view_state=view_state,
-        map_style=map_style_url,
-        tooltip=tooltip,
-    )
+            deck = pdk.Deck(
+                layers=layers,
+                initial_view_state=view_state,
+                map_style=map_style_url,
+                tooltip=tooltip,
+            )
 
-    st.pydeck_chart(deck, use_container_width=True, height=700)
+            st.pydeck_chart(deck, use_container_width=True, height=700)
+
+    with col_consola:
+        _render_consola_derecha()
 
     df_sin_sec_tabla = df_base[df_base["sector"] == "Sin sector"][
         ["cliente", "predio_viv", "sector", "lon", "lat"]
@@ -710,6 +850,7 @@ def render_visor_interactivo(
 # laterales (volumen de consulta, sincronizar sector_hidr en PostgreSQL y recargar)
 # y dibujar el visor interactivo.
 # ==============================================================================
+_init_consola()
 st.title("Mapa de Usuarios y Sectores — MIAA")
 
 if "forzar_bd" not in st.session_state:
@@ -746,15 +887,26 @@ df_usuarios = cargar_usuarios(
     sectores_data=sectores_data,
 )
 
+log_consola(
+    f"Datos listos ({opcion_carga}) -> {len(df_usuarios):,} usuarios cargados | {len(sectores_data):,} polígonos | Total BD: {total_bd:,}.",
+    "OK",
+)
+
 if st.session_state.forzar_bd:
     st.session_state.forzar_bd = False
 
 if btn_sincronizar:
+    log_consola("Iniciando sincronización de sector_hidr en PostgreSQL...", "BD")
     with st.spinner("Escribiendo sector en columna sector_hidr de usuarios_miaa..."):
         actualizados = sincronizar_sector_hidr_en_tabla(df_usuarios)
+    log_consola(
+        f"Sincronización completada: {actualizados:,} registros actualizados en sector_hidr.",
+        "OK",
+    )
     st.success(f"Sincronización completada: {actualizados:,} registros actualizados en sector_hidr.")
 
 if btn_recargar:
+    log_consola("Forzando recarga directa desde PostgreSQL y limpiando caché...", "WARN")
     st.session_state.forzar_bd = True
     st.cache_data.clear()
     st.rerun()
