@@ -105,18 +105,6 @@ st.markdown(
         color: #0077b6;
         line-height: 1.15;
     }
-    div[data-testid="stDeckGlJsonChart"] {
-        border: 2px solid #0077b6 !important;
-        border-radius: 10px !important;
-        padding: 4px !important;
-        background-color: #ffffff !important;
-        box-shadow: 0 3px 10px rgba(0, 119, 182, 0.12) !important;
-        overflow: hidden !important;
-    }
-    div[data-testid="stDeckGlJsonChart"] > div,
-    div[data-testid="stDeckGlJsonChart"] iframe {
-        border-radius: 7px !important;
-    }
     .console-header {
         background-color: #0b1a29;
         color: #e2e8f0;
@@ -632,9 +620,8 @@ def sincronizar_sector_hidr_en_tabla(
 
 # ==============================================================================
 # SECCIÓN 7: Tarjetas KPI, mapa Pydeck seleccionable y consola a la derecha
-# Sirve para mostrar indicadores, permitir seleccionar puntos en el mapa sin
-# que el polígono intercepte el puntero, mostrar detalle del punto elegido y
-# mantener la consola de registros a la derecha.
+# Sirve para mostrar indicadores, permitir seleccionar tanto puntos como polígonos
+# de sector en el mapa, mostrar el detalle de la selección y mantener la consola.
 # ==============================================================================
 def _render_kpi_cards(
     total_bd: int,
@@ -707,32 +694,44 @@ def _df_a_records_ligeros(df: pd.DataFrame, conteo_por_sector: dict[str, int]) -
     return records
 
 
-def _extraer_punto_seleccionado(
+def _extraer_seleccion_mapa(
     event_state,
     records_con: list[dict],
     records_sin: list[dict],
-) -> dict | None:
+    poligonos_con_info: list[dict],
+) -> tuple[str | None, dict | None]:
+    """Devuelve ('punto', registro_punto) o ('poligono', registro_poligono) si hay selección."""
     if not event_state or not getattr(event_state, "selection", None):
-        return None
+        return None, None
     indices_por_capa = event_state.selection.indices or {}
-    # capa 0 = sectores (no pickable), capa 1 = con sector, capa 2 = sin sector
+
     if "capa_con_sector" in indices_por_capa and indices_por_capa["capa_con_sector"]:
         idx = indices_por_capa["capa_con_sector"][0]
         if 0 <= idx < len(records_con):
-            return records_con[idx]
+            return "punto", records_con[idx]
+
     if "capa_sin_sector" in indices_por_capa and indices_por_capa["capa_sin_sector"]:
         idx = indices_por_capa["capa_sin_sector"][0]
         if 0 <= idx < len(records_sin):
-            return records_sin[idx]
+            return "punto", records_sin[idx]
+
+    if "capa_sectores" in indices_por_capa and indices_por_capa["capa_sectores"]:
+        idx = indices_por_capa["capa_sectores"][0]
+        if 0 <= idx < len(poligonos_con_info):
+            return "poligono", poligonos_con_info[idx]
+
     for nombre_capa, idxs in indices_por_capa.items():
         if not idxs:
             continue
         idx = idxs[0]
+        if "sector" in nombre_capa and 0 <= idx < len(poligonos_con_info):
+            return "poligono", poligonos_con_info[idx]
         if "sin" in nombre_capa and 0 <= idx < len(records_sin):
-            return records_sin[idx]
+            return "punto", records_sin[idx]
         if 0 <= idx < len(records_con):
-            return records_con[idx]
-    return None
+            return "punto", records_con[idx]
+
+    return None, None
 
 
 @st.fragment
@@ -797,128 +796,144 @@ def render_visor_interactivo(
 
     col_mapa, col_consola = st.columns([2.4, 1], gap="medium")
 
-    records_con = _df_a_records_ligeros(df_con_sector, conteo_por_sector) if not df_con_sector.empty else []
-    records_sin = _df_a_records_ligeros(df_sin_sector, conteo_por_sector) if not df_sin_sector.empty else []
-    punto_elegido = None
+    records_con = (
+        _df_a_records_ligeros(df_con_sector, conteo_por_sector)
+        if not df_con_sector.empty
+        else []
+    )
+    records_sin = (
+        _df_a_records_ligeros(df_sin_sector, conteo_por_sector)
+        if not df_sin_sector.empty
+        else []
+    )
+    tipo_seleccion = None
+    dato_seleccion = None
 
     with col_mapa:
-        if puntos_visibles_total == 0 and not poligonos_con_info:
-            st.warning("No hay capas o registros visibles con los filtros actuales.")
-        else:
-            if not df_filtrado.empty:
-                lat_centro = float(df_filtrado["lat"].mean())
-                lon_centro = float(df_filtrado["lon"].mean())
-                zoom_nivel = 12.5 if sector_seleccionado != "Todos los sectores" else 11.5
+        with st.container(border=True):
+            if puntos_visibles_total == 0 and not poligonos_con_info:
+                st.warning("No hay capas o registros visibles con los filtros actuales.")
             else:
-                lat_centro = 21.8853
-                lon_centro = -102.2916
-                zoom_nivel = 11.5
+                if not df_filtrado.empty:
+                    lat_centro = float(df_filtrado["lat"].mean())
+                    lon_centro = float(df_filtrado["lon"].mean())
+                    zoom_nivel = 12.5 if sector_seleccionado != "Todos los sectores" else 11.5
+                else:
+                    lat_centro = 21.8853
+                    lon_centro = -102.2916
+                    zoom_nivel = 11.5
 
-            view_state = pdk.ViewState(
-                latitude=lat_centro,
-                longitude=lon_centro,
-                zoom=zoom_nivel,
-                pitch=0,
-            )
-
-            map_style_url = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
-            color_borde_sector = [0, 119, 182, 220]
-            color_borde_punto = [15, 23, 42, 160]
-
-            layers = []
-
-            # pickable=False para que los polígonos no bloqueen el clic ni hover sobre los puntos
-            if poligonos_con_info:
-                capa_sectores = pdk.Layer(
-                    "PolygonLayer",
-                    id="capa_sectores",
-                    data=poligonos_con_info,
-                    get_polygon="polygon",
-                    get_fill_color=[0, 0, 0, 0],
-                    get_line_color=color_borde_sector,
-                    line_width_min_pixels=1.5,
-                    stroked=True,
-                    filled=True,
-                    extruded=False,
-                    pickable=False,
-                    auto_highlight=False,
+                view_state = pdk.ViewState(
+                    latitude=lat_centro,
+                    longitude=lon_centro,
+                    zoom=zoom_nivel,
+                    pitch=0,
                 )
-                layers.append(capa_sectores)
 
-            if records_con:
-                capa_con_sector = pdk.Layer(
-                    "ScatterplotLayer",
-                    id="capa_con_sector",
-                    data=records_con,
-                    get_position=["lon", "lat"],
-                    get_fill_color=[0, 200, 100, 210],
-                    get_line_color=color_borde_punto,
-                    get_radius=4,
-                    radius_min_pixels=4,
-                    radius_max_pixels=6,
-                    pickable=True,
-                    auto_highlight=True,
-                    highlight_color=[255, 215, 0, 255],
+                map_style_url = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
+                color_borde_sector = [0, 119, 182, 220]
+                color_borde_punto = [15, 23, 42, 160]
+
+                layers = []
+
+                # Polígonos seleccionables con relleno casi transparente para no ocultar puntos
+                if poligonos_con_info:
+                    capa_sectores = pdk.Layer(
+                        "PolygonLayer",
+                        id="capa_sectores",
+                        data=poligonos_con_info,
+                        get_polygon="polygon",
+                        get_fill_color=[0, 119, 182, 12],
+                        get_line_color=color_borde_sector,
+                        line_width_min_pixels=1.5,
+                        stroked=True,
+                        filled=True,
+                        extruded=False,
+                        pickable=True,
+                        auto_highlight=True,
+                        highlight_color=[0, 119, 182, 55],
+                    )
+                    layers.append(capa_sectores)
+
+                if records_con:
+                    capa_con_sector = pdk.Layer(
+                        "ScatterplotLayer",
+                        id="capa_con_sector",
+                        data=records_con,
+                        get_position=["lon", "lat"],
+                        get_fill_color=[0, 200, 100, 210],
+                        get_line_color=color_borde_punto,
+                        get_radius=4,
+                        radius_min_pixels=4,
+                        radius_max_pixels=6,
+                        pickable=True,
+                        auto_highlight=True,
+                        highlight_color=[255, 215, 0, 255],
+                    )
+                    layers.append(capa_con_sector)
+
+                if records_sin:
+                    capa_sin_sector = pdk.Layer(
+                        "ScatterplotLayer",
+                        id="capa_sin_sector",
+                        data=records_sin,
+                        get_position=["lon", "lat"],
+                        get_fill_color=[225, 29, 72, 235],
+                        get_line_color=[255, 255, 255, 235],
+                        get_radius=4,
+                        radius_min_pixels=4,
+                        radius_max_pixels=6,
+                        pickable=True,
+                        auto_highlight=True,
+                        highlight_color=[255, 215, 0, 255],
+                    )
+                    layers.append(capa_sin_sector)
+
+                tooltip = {
+                    "html": (
+                        "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.45;'>"
+                        "<b style='color: #00d4ff;'>cliente:</b> {cliente}<br/>"
+                        "<b style='color: #38bdf8;'>predio_viv:</b> {predio_viv}<br/>"
+                        "<b style='color: #00ff88;'>sector:</b> {sector}<br/>"
+                        "<b style='color: #ffd700;'>usuarios_sector:</b> {usuarios_sector}"
+                        "</div>"
+                    ),
+                    "style": {
+                        "backgroundColor": "#081421",
+                        "color": "#ffffff",
+                        "border": "1px solid #00d4ff",
+                        "borderRadius": "6px",
+                    },
+                }
+
+                deck = pdk.Deck(
+                    layers=layers,
+                    initial_view_state=view_state,
+                    map_style=map_style_url,
+                    tooltip=tooltip,
                 )
-                layers.append(capa_con_sector)
 
-            if records_sin:
-                capa_sin_sector = pdk.Layer(
-                    "ScatterplotLayer",
-                    id="capa_sin_sector",
-                    data=records_sin,
-                    get_position=["lon", "lat"],
-                    get_fill_color=[225, 29, 72, 235],
-                    get_line_color=[255, 255, 255, 235],
-                    get_radius=4,
-                    radius_min_pixels=4,
-                    radius_max_pixels=6,
-                    pickable=True,
-                    auto_highlight=True,
-                    highlight_color=[255, 215, 0, 255],
+                evento_mapa = st.pydeck_chart(
+                    deck,
+                    use_container_width=True,
+                    height=660,
+                    on_select="rerun",
+                    selection_mode="single-object",
+                    key="mapa_usuarios_deck",
                 )
-                layers.append(capa_sin_sector)
-
-            tooltip = {
-                "html": (
-                    "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.45;'>"
-                    "<b style='color: #00d4ff;'>cliente:</b> {cliente}<br/>"
-                    "<b style='color: #38bdf8;'>predio_viv:</b> {predio_viv}<br/>"
-                    "<b style='color: #00ff88;'>sector:</b> {sector}<br/>"
-                    "<b style='color: #ffd700;'>usuarios_sector:</b> {usuarios_sector}"
-                    "</div>"
-                ),
-                "style": {
-                    "backgroundColor": "#081421",
-                    "color": "#ffffff",
-                    "border": "1px solid #00d4ff",
-                    "borderRadius": "6px",
-                },
-            }
-
-            deck = pdk.Deck(
-                layers=layers,
-                initial_view_state=view_state,
-                map_style=map_style_url,
-                tooltip=tooltip,
-            )
-
-            evento_mapa = st.pydeck_chart(
-                deck,
-                use_container_width=True,
-                height=700,
-                on_select="rerun",
-                selection_mode="single-object",
-                key="mapa_usuarios_deck",
-            )
-            punto_elegido = _extraer_punto_seleccionado(
-                evento_mapa, records_con, records_sin
-            )
-            if punto_elegido:
-                log_consola(
-                    f"Punto seleccionado -> cliente: {punto_elegido.get('cliente')} | sector: {punto_elegido.get('sector')} | predio_viv: {punto_elegido.get('predio_viv')}",
-                    "OK",
+                tipo_seleccion, dato_seleccion = _extraer_seleccion_mapa(
+                    evento_mapa, records_con, records_sin, poligonos_con_info
                 )
+                if tipo_seleccion == "punto" and dato_seleccion:
+                    log_consola(
+                        f"Punto seleccionado -> cliente: {dato_seleccion.get('cliente')} | sector: {dato_seleccion.get('sector')} | predio_viv: {dato_seleccion.get('predio_viv')}",
+                        "OK",
+                    )
+                elif tipo_seleccion == "poligono" and dato_seleccion:
+                    log_consola(
+                        f"Polígono seleccionado -> sector: {dato_seleccion.get('sector')} | usuarios_sector: {dato_seleccion.get('usuarios_sector')}",
+                        "OK",
+                    )
 
     with col_consola:
         consola_slot = st.empty()
@@ -959,12 +974,17 @@ def render_visor_interactivo(
                 unsafe_allow_html=True,
             )
 
-    if punto_elegido:
+    if tipo_seleccion == "punto" and dato_seleccion:
         st.info(
-            f"**Punto seleccionado:** Cliente `{punto_elegido.get('cliente')}` | "
-            f"Predio/Viv `{punto_elegido.get('predio_viv')}` | "
-            f"Sector `{punto_elegido.get('sector')}` | "
-            f"Coords `({punto_elegido.get('lon')}, {punto_elegido.get('lat')})`"
+            f"**Punto seleccionado:** Cliente `{dato_seleccion.get('cliente')}` | "
+            f"Predio/Viv `{dato_seleccion.get('predio_viv')}` | "
+            f"Sector `{dato_seleccion.get('sector')}` | "
+            f"Coords `({dato_seleccion.get('lon')}, {dato_seleccion.get('lat')})`"
+        )
+    elif tipo_seleccion == "poligono" and dato_seleccion:
+        st.info(
+            f"**Polígono de sector seleccionado:** Sector `{dato_seleccion.get('sector')}` | "
+            f"Usuarios en sector `{dato_seleccion.get('usuarios_sector')}`"
         )
 
     df_sin_sec_tabla = df_base[df_base["sector"] == "Sin sector"][
