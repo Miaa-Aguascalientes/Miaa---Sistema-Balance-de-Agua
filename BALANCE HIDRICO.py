@@ -8,6 +8,7 @@ import gzip
 import json
 import pickle
 from pathlib import Path
+import time
 from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
@@ -196,6 +197,35 @@ def log_consola(mensaje: str, nivel: str = "INFO"):
     )
     if len(st.session_state.consola_logs) > 250:
         st.session_state.consola_logs = st.session_state.consola_logs[-250:]
+
+
+def _construir_html_consola(logs: list[dict]) -> str:
+    lineas_html = []
+    for item in reversed(logs):
+        nivel = item.get("nivel", "INFO")
+        if nivel == "OK":
+            tag_cls = "log-tag-ok"
+        elif nivel == "WARN":
+            tag_cls = "log-tag-warn"
+        elif nivel == "BD":
+            tag_cls = "log-tag-bd"
+        else:
+            tag_cls = "log-tag-info"
+
+        lineas_html.append(
+            f'<div class="log-line">'
+            f'<span class="log-time">[{item["hora"]}]</span> '
+            f'<span class="{tag_cls}">[{nivel}]</span> '
+            f'<span>{item["mensaje"]}</span>'
+            f"</div>"
+        )
+    return (
+        '<div class="console-header">'
+        '<span>🖥 CONSOLA DE REGISTROS</span>'
+        f'<span style="color:#00d4ff;">{len(logs)} eventos</span>'
+        "</div>"
+        f'<div class="console-box">{"".join(lineas_html)}</div>'
+    )
 
 
 def _limpiar_sector(val: object) -> str:
@@ -492,15 +522,20 @@ def cargar_usuarios(
 
 
 # ==============================================================================
-# SECCIÓN 6: Sincronización del campo sector_hidr en PostgreSQL
+# SECCIÓN 6: Sincronización rápida del campo sector_hidr en PostgreSQL
 # Sirve para guardar en la columna "sector_hidr" de "Usuarios"."usuarios_miaa"
-# el nombre del sector asignado a cada cliente cuando se pulsa sincronizar.
+# el sector asignado a cada cliente en lotes grandes reportando avance en vivo.
 # ==============================================================================
-def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
-    """Inserta en "Usuarios"."usuarios_miaa"."sector_hidr" el sector asignado a cada cliente."""
+def sincronizar_sector_hidr_en_tabla(
+    df_con_sector: pd.DataFrame,
+    consola_slot=None,
+) -> int:
+    """Actualiza "Usuarios"."usuarios_miaa"."sector_hidr" en lotes y reporta avance."""
     if df_con_sector.empty:
+        log_consola("No hay registros cargados para sincronizar.", "WARN")
         return 0
 
+    t0 = time.perf_counter()
     engine = get_engine()
     asignaciones = (
         df_con_sector[["cliente", "sector"]]
@@ -508,15 +543,25 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
         .drop_duplicates(subset=["cliente"])
     )
     if asignaciones.empty:
+        log_consola("Sin clientes válidos para actualizar sector_hidr.", "WARN")
         return 0
 
-    records = [
-        {"cliente": str(r.cliente).strip(), "sector": _limpiar_sector(r.sector)}
-        for r in asignaciones.itertuples(index=False)
-        if str(r.cliente).strip()
-    ]
-    if not records:
+    clientes = [str(c).strip() for c in asignaciones["cliente"].tolist() if str(c).strip()]
+    sectores = [_limpiar_sector(s) for s in asignaciones["sector"].tolist()]
+    pares = [(c, s) for c, s in zip(clientes, sectores) if c]
+    total_lotes = len(pares)
+
+    if total_lotes == 0:
         return 0
+
+    tam_lote = 25_000
+    num_lotes = (total_lotes + tam_lote - 1) // tam_lote
+    log_consola(
+        f"Preparados {total_lotes:,} clientes en {num_lotes} lote(s) de {tam_lote:,}.",
+        "BD",
+    )
+    if consola_slot is not None:
+        consola_slot.markdown(_construir_html_consola(st.session_state.consola_logs), unsafe_allow_html=True)
 
     total_actualizados = 0
     with engine.begin() as conn:
@@ -530,14 +575,39 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
         )
         stmt = text(
             """
-            UPDATE "Usuarios"."usuarios_miaa"
-            SET "sector_hidr" = :sector
-            WHERE BTRIM(cliente::text) = :cliente;
+            UPDATE "Usuarios"."usuarios_miaa" AS u
+            SET "sector_hidr" = v.sector
+            FROM UNNEST(:clientes, :sectores) AS v(cliente, sector)
+            WHERE BTRIM(u.cliente::text) = v.cliente;
             """
         )
-        for i in range(0, len(records), 5000):
-            res = conn.execute(stmt, records[i : i + 5000])
-            total_actualizados += res.rowcount or 0
+
+        for idx_lote, i in enumerate(range(0, total_lotes, tam_lote), start=1):
+            sub = pares[i : i + tam_lote]
+            sub_clientes = [x[0] for x in sub]
+            sub_sectores = [x[1] for x in sub]
+            t_lote = time.perf_counter()
+            res = conn.execute(stmt, {"clientes": sub_clientes, "sectores": sub_sectores})
+            filas = res.rowcount or 0
+            total_actualizados += filas
+            dt_lote = time.perf_counter() - t_lote
+            log_consola(
+                f"Lote {idx_lote}/{num_lotes}: +{filas:,} filas actualizadas en {dt_lote:.2f}s (acumulado: {total_actualizados:,}).",
+                "BD",
+            )
+            if consola_slot is not None:
+                consola_slot.markdown(
+                    _construir_html_consola(st.session_state.consola_logs),
+                    unsafe_allow_html=True,
+                )
+
+    dt_total = time.perf_counter() - t0
+    log_consola(
+        f"Sincronización finalizada en {dt_total:.2f}s: {total_actualizados:,} registros en sector_hidr.",
+        "OK",
+    )
+    if consola_slot is not None:
+        consola_slot.markdown(_construir_html_consola(st.session_state.consola_logs), unsafe_allow_html=True)
 
     return total_actualizados
 
@@ -610,51 +680,6 @@ def _render_kpi_cards(
         "</div>"
     )
     st.markdown(html_kpis, unsafe_allow_html=True)
-
-
-def _render_consola_derecha():
-    _init_consola()
-    logs = st.session_state.consola_logs
-
-    st.markdown(
-        '<div class="console-header">'
-        '<span>🖥 CONSOLA DE REGISTROS</span>'
-        f'<span style="color:#00d4ff;">{len(logs)} eventos</span>'
-        "</div>",
-        unsafe_allow_html=True,
-    )
-
-    lineas_html = []
-    for item in reversed(logs):
-        nivel = item.get("nivel", "INFO")
-        if nivel == "OK":
-            tag_cls = "log-tag-ok"
-        elif nivel == "WARN":
-            tag_cls = "log-tag-warn"
-        elif nivel == "BD":
-            tag_cls = "log-tag-bd"
-        else:
-            tag_cls = "log-tag-info"
-
-        lineas_html.append(
-            f'<div class="log-line">'
-            f'<span class="log-time">[{item["hora"]}]</span> '
-            f'<span class="{tag_cls}">[{nivel}]</span> '
-            f'<span>{item["mensaje"]}</span>'
-            f"</div>"
-        )
-
-    st.markdown(
-        f'<div class="console-box">{"".join(lineas_html)}</div>',
-        unsafe_allow_html=True,
-    )
-
-    if st.button("🧹 Limpiar consola", use_container_width=True, key="btn_limpiar_consola"):
-        ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
-        st.session_state.consola_logs = [
-            {"hora": ahora, "nivel": "INFO", "mensaje": "Consola limpiada."}
-        ]
-        st.rerun()
 
 
 def _df_a_records_ligeros(df: pd.DataFrame, conteo_por_sector: dict[str, int]) -> list[dict]:
@@ -826,7 +851,43 @@ def render_visor_interactivo(
             st.pydeck_chart(deck, use_container_width=True, height=700)
 
     with col_consola:
-        _render_consola_derecha()
+        consola_slot = st.empty()
+        consola_slot.markdown(
+            _construir_html_consola(st.session_state.consola_logs),
+            unsafe_allow_html=True,
+        )
+
+        col_b1, col_b2 = st.columns(2, gap="small")
+        with col_b1:
+            btn_sincronizar_frag = st.button(
+                "💾 Sincronizar sector_hidr",
+                use_container_width=True,
+                key="btn_sincronizar_consola",
+            )
+        with col_b2:
+            btn_limpiar_frag = st.button(
+                "🧹 Limpiar consola",
+                use_container_width=True,
+                key="btn_limpiar_consola",
+            )
+
+        if btn_sincronizar_frag:
+            log_consola("Iniciando sincronización de sector_hidr en PostgreSQL...", "BD")
+            consola_slot.markdown(
+                _construir_html_consola(st.session_state.consola_logs),
+                unsafe_allow_html=True,
+            )
+            sincronizar_sector_hidr_en_tabla(df_base, consola_slot=consola_slot)
+
+        if btn_limpiar_frag:
+            ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
+            st.session_state.consola_logs = [
+                {"hora": ahora, "nivel": "INFO", "mensaje": "Consola limpiada."}
+            ]
+            consola_slot.markdown(
+                _construir_html_consola(st.session_state.consola_logs),
+                unsafe_allow_html=True,
+            )
 
     df_sin_sec_tabla = df_base[df_base["sector"] == "Sin sector"][
         ["cliente", "predio_viv", "sector", "lon", "lat"]
@@ -847,8 +908,7 @@ def render_visor_interactivo(
 # ==============================================================================
 # SECCIÓN 8: Título, Sidebar, ejecución y renderizado principal
 # Sirve para mostrar el título de la aplicación, gestionar los controles
-# laterales (volumen de consulta, sincronizar sector_hidr en PostgreSQL y recargar)
-# y dibujar el visor interactivo.
+# laterales (volumen de consulta y recargar) y dibujar el visor interactivo.
 # ==============================================================================
 _init_consola()
 st.title("Mapa de Usuarios y Sectores — MIAA")
@@ -876,7 +936,6 @@ with st.sidebar:
         "Muestra 50,000": 50_000,
     }
 
-    btn_sincronizar = st.button("💾 Sincronizar sector_hidr en PostgreSQL", use_container_width=True)
     btn_recargar = st.button("🔄 Recargar desde PostgreSQL", use_container_width=True)
 
 total_bd = obtener_total_usuarios_bd(forzar_bd=st.session_state.forzar_bd)
@@ -894,16 +953,6 @@ log_consola(
 
 if st.session_state.forzar_bd:
     st.session_state.forzar_bd = False
-
-if btn_sincronizar:
-    log_consola("Iniciando sincronización de sector_hidr en PostgreSQL...", "BD")
-    with st.spinner("Escribiendo sector en columna sector_hidr de usuarios_miaa..."):
-        actualizados = sincronizar_sector_hidr_en_tabla(df_usuarios)
-    log_consola(
-        f"Sincronización completada: {actualizados:,} registros actualizados en sector_hidr.",
-        "OK",
-    )
-    st.success(f"Sincronización completada: {actualizados:,} registros actualizados en sector_hidr.")
 
 if btn_recargar:
     log_consola("Forzando recarga directa desde PostgreSQL y limpiando caché...", "WARN")
