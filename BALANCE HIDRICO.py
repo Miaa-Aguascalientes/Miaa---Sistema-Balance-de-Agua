@@ -386,10 +386,13 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     else:
         df_view = df_sect[["cliente", "predio_viv", "sector", "lon", "lat"]]
 
-    m1, m2, m3 = st.columns(3)
+    sin_sector_count = int((df_view["sector"] == "Sin sector").sum()) if not df_view.empty else 0
+
+    m1, m2, m3, m4 = st.columns(4)
     m1.metric("Puntos en mapa", f"{len(df_view):,}")
     m2.metric("Total cargados", f"{len(df_base):,}")
     m3.metric("Polígonos de sector", f"{len(poligonos_visibles):,}")
+    m4.metric("Sin sector", f"{sin_sector_count:,}")
 
     if df_view.empty and (not mostrar_sectores or not poligonos_visibles):
         st.warning("Sin coincidencias para los filtros aplicados.")
