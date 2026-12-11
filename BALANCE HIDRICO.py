@@ -6,7 +6,7 @@ import numpy as np
 import pandas as pd
 import pydeck as pdk
 import streamlit as st
-from shapely.geometry import Point, Polygon, shape
+from shapely.geometry import Point, shape
 from shapely.strtree import STRtree
 from sqlalchemy import create_engine, text
 
@@ -67,11 +67,11 @@ def get_engine():
 
 def _ruta_cache_usuarios(limite: int | None) -> Path:
     sufijo = f"limit_{limite}" if limite else "all"
-    return CACHE_DIR / f"usuarios_con_sector_{sufijo}.pkl.gz"
+    return CACHE_DIR / f"usuarios_mapa_{sufijo}.pkl.gz"
 
 
 def _ruta_cache_sectores() -> Path:
-    return CACHE_DIR / "sectores_hidr_4326.pkl.gz"
+    return CACHE_DIR / "sectores_mapa_4326.pkl.gz"
 
 
 @st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando sectores hidráulicos...")
@@ -93,11 +93,14 @@ def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
         SELECT
             BTRIM(sector::text) AS sector,
             ST_AsGeoJSON(
-                ST_Force2D(
-                    CASE
-                        WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
-                        ELSE geom
-                    END
+                ST_Transform(
+                    ST_Force2D(
+                        CASE
+                            WHEN ST_SRID(geom) = 0 THEN ST_SetSRID(geom, 32613)
+                            ELSE geom
+                        END
+                    ),
+                    4326
                 ),
                 6
             ) AS geojson
@@ -144,19 +147,16 @@ def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
     return features
 
 
-def asignar_sectores_shapely(df: pd.DataFrame, sectores_data: list[dict]) -> pd.DataFrame:
-    """Cruza espacialmente cada punto (lon, lat) con los polígonos de sectores_hidr en EPSG:4326."""
+def _cruce_espacial_puntos_sectores(df: pd.DataFrame, sectores_data: list[dict]) -> pd.Series:
+    """Asigna a cada fila de df el nombre de 'sector' donde cae su punto (lon, lat)."""
     if df.empty or not sectores_data:
-        df["sector"] = "Sin sector"
-        return df
+        return pd.Series(["Sin sector"] * len(df), index=df.index)
 
     geoms = []
     nombres = []
     for item in sectores_data:
         try:
-            poly = Polygon(item["polygon"][0]) if isinstance(item["polygon"][0][0][0], (int, float)) else shape(
-                {"type": "Polygon", "coordinates": item["polygon"]}
-            )
+            poly = shape({"type": "Polygon", "coordinates": item["polygon"]})
             if not poly.is_valid:
                 poly = poly.buffer(0)
             if not poly.is_empty:
@@ -166,28 +166,29 @@ def asignar_sectores_shapely(df: pd.DataFrame, sectores_data: list[dict]) -> pd.
             continue
 
     if not geoms:
-        df["sector"] = "Sin sector"
-        return df
+        return pd.Series(["Sin sector"] * len(df), index=df.index)
 
+    geom_to_sector = {id(g): n for g, n in zip(geoms, nombres)}
     tree = STRtree(geoms)
+
     lons = df["lon"].to_numpy(dtype=np.float64)
     lats = df["lat"].to_numpy(dtype=np.float64)
-    asignados = ["Sin sector"] * len(df)
+    resultado = ["Sin sector"] * len(df)
 
     for idx, (x, y) in enumerate(zip(lons, lats)):
         pt = Point(float(x), float(y))
-        candidatos = tree.query(pt)
-        for cand in candidatos:
-            poly = geoms[cand] if isinstance(cand, (int, np.integer)) else cand
-            if poly.covers(pt) or poly.intersects(pt):
-                asignados[idx] = nombres[geoms.index(poly)] if not isinstance(cand, (int, np.integer)) else nombres[int(cand)]
-                break
+        hits = tree.query(pt, predicate="intersects")
+        if len(hits) > 0:
+            first = hits[0]
+            if isinstance(first, (int, np.integer)):
+                resultado[idx] = nombres[int(first)]
+            else:
+                resultado[idx] = geom_to_sector.get(id(first), "Sin sector")
 
-    df["sector"] = asignados
-    return df
+    return pd.Series(resultado, index=df.index)
 
 
-@st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando usuarios y cruzando sectores...")
+@st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando usuarios y calculando sector de cada punto...")
 def cargar_usuarios(
     limite: int | None = None,
     forzar_bd: bool = False,
@@ -272,7 +273,7 @@ def cargar_usuarios(
     if sectores_data is None:
         sectores_data = cargar_sectores(forzar_bd=forzar_bd)
 
-    df = asignar_sectores_shapely(df, sectores_data)
+    df["sector"] = _cruce_espacial_puntos_sectores(df, sectores_data)
 
     try:
         with gzip.open(cache_file, "wb", compresslevel=3) as f:
@@ -283,16 +284,29 @@ def cargar_usuarios(
     return df
 
 
-def guardar_sectores_en_postgres(df_con_sector: pd.DataFrame) -> int:
-    """Escribe el sector calculado en la columna sector_hidr de usuarios_miaa por cliente."""
+def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
+    """Inserta en "Usuarios"."usuarios_miaa"."sector_hidr" el sector asignado a cada cliente."""
     if df_con_sector.empty:
         return 0
 
     engine = get_engine()
-    validos = df_con_sector[df_con_sector["sector"] != "Sin sector"][["cliente", "sector"]].drop_duplicates(subset=["cliente"])
-    if validos.empty:
+    asignaciones = (
+        df_con_sector[["cliente", "sector"]]
+        .dropna(subset=["cliente"])
+        .drop_duplicates(subset=["cliente"])
+    )
+    if asignaciones.empty:
         return 0
 
+    records = [
+        {"cliente": str(r.cliente).strip(), "sector": _limpiar_sector(r.sector)}
+        for r in asignaciones.itertuples(index=False)
+        if str(r.cliente).strip()
+    ]
+    if not records:
+        return 0
+
+    total_actualizados = 0
     with engine.begin() as conn:
         conn.execute(
             text(
@@ -302,22 +316,18 @@ def guardar_sectores_en_postgres(df_con_sector: pd.DataFrame) -> int:
                 """
             )
         )
-
-        # Actualización por lotes desde valores calculados
-        records = [{"cliente": str(r.cliente), "sector": str(r.sector)} for r in validos.itertuples(index=False)]
-        total = 0
         stmt = text(
             """
             UPDATE "Usuarios"."usuarios_miaa"
             SET "sector_hidr" = :sector
-            WHERE cliente::text = :cliente;
+            WHERE BTRIM(cliente::text) = :cliente;
             """
         )
         for i in range(0, len(records), 5000):
             res = conn.execute(stmt, records[i : i + 5000])
-            total += res.rowcount or 0
+            total_actualizados += res.rowcount or 0
 
-    return total
+    return total_actualizados
 
 
 def _df_a_records_ligeros(df: pd.DataFrame) -> list[dict]:
@@ -485,14 +495,8 @@ with st.sidebar:
         "Muestra 50,000": 50_000,
     }
 
-    if st.button("🔄 Sincronizar desde PostgreSQL"):
-        st.session_state.forzar_bd = True
-        st.cache_data.clear()
-        st.rerun()
-
-    if st.button("Limpiar caché y recargar"):
-        st.cache_data.clear()
-        st.rerun()
+    btn_sincronizar = st.button("💾 Sincronizar sector_hidr en PostgreSQL")
+    btn_recargar = st.button("🔄 Recargar desde PostgreSQL")
 
 sectores_data = cargar_sectores(forzar_bd=st.session_state.forzar_bd)
 df_usuarios = cargar_usuarios(
@@ -503,5 +507,15 @@ df_usuarios = cargar_usuarios(
 
 if st.session_state.forzar_bd:
     st.session_state.forzar_bd = False
+
+if btn_sincronizar:
+    with st.spinner("Escribiendo sector en columna sector_hidr de usuarios_miaa..."):
+        actualizados = sincronizar_sector_hidr_en_tabla(df_usuarios)
+    st.success(f"Sincronización completada: {actualizados:,} registros actualizados en sector_hidr.")
+
+if btn_recargar:
+    st.session_state.forzar_bd = True
+    st.cache_data.clear()
+    st.rerun()
 
 render_visor_interactivo(df_usuarios, sectores_data)
