@@ -1,12 +1,14 @@
 # ==============================================================================
 # SECCIÓN 1: Imports, configuración de página (tema claro y favicon), CSS y caché
-# Sirve para inicializar dependencias, configurar el favicon y ancho completo,
-# aplicar el tema claro institucional y preparar la carpeta de caché en disco.
+# Sirve para inicializar dependencias, configurar favicon y ancho completo, aplicar
+# el diseño claro tipo MIAA de las capturas y preparar .cache_miaa.
 # ==============================================================================
 import gzip
 import json
 import pickle
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import pydeck as pdk
@@ -32,30 +34,77 @@ st.markdown(
     """
     <style>
     .stApp {
-        background-color: #f4f7fb;
-        color: #0f172a;
+        background-color: #f4f6f9;
+        color: #1e293b;
+        font-family: 'Segoe UI', system-ui, -apple-system, sans-serif;
     }
     section[data-testid="stSidebar"] {
         background-color: #ffffff;
-        border-right: 1px solid #dbe4ee;
+        border-right: 1px solid #e2e8f0;
     }
-    h1, h2, h3 {
-        color: #005b96 !important;
-        font-family: 'Segoe UI', sans-serif;
+    .miaa-header-bar {
+        background-color: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 12px 20px;
+        margin-bottom: 14px;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+    }
+    .miaa-header-title {
+        font-size: 1.35rem;
+        font-weight: 700;
+        color: #0f172a;
+        margin: 0;
+    }
+    .miaa-header-date {
+        font-size: 0.82rem;
+        color: #64748b;
+    }
+    .miaa-card {
+        background-color: #ffffff;
+        border: 1px solid #e2e8f0;
+        border-radius: 10px;
+        padding: 14px 16px;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+        margin-bottom: 12px;
     }
     div[data-testid="stMetric"] {
         background-color: #ffffff;
-        border: 1px solid #dbe4ee;
+        border: 1px solid #e2e8f0;
         border-radius: 10px;
         padding: 12px 16px;
-        box-shadow: 0 2px 6px rgba(15, 23, 42, 0.04);
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
     }
     div[data-testid="stMetricLabel"] {
         color: #475569 !important;
-        font-weight: 600;
+        font-size: 0.78rem !important;
+        font-weight: 700 !important;
+        text-transform: uppercase;
     }
     div[data-testid="stMetricValue"] {
-        color: #0077b6 !important;
+        color: #0f172a !important;
+        font-size: 1.55rem !important;
+        font-weight: 700 !important;
+    }
+    .mapa-panel-flotante {
+        background: rgba(255, 255, 255, 0.95);
+        border: 1px solid #cbd5e1;
+        border-radius: 8px;
+        padding: 10px 12px;
+        box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
+        font-size: 0.84rem;
+        color: #1e293b;
+    }
+    .mapa-panel-titulo {
+        font-weight: 700;
+        color: #0f172a;
+        font-size: 0.82rem;
+        margin-bottom: 6px;
+        border-bottom: 1px solid #e2e8f0;
+        padding-bottom: 4px;
     }
     </style>
     """,
@@ -416,13 +465,25 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
 
 
 # ==============================================================================
-# SECCIÓN 7: Capas independientes, selector de mapa (Claro/Negro) y visor Pydeck
-# Sirve para controlar el estilo del mapa base (claro u oscuro), activar/desactivar
-# de forma independiente las capas de sectores, usuarios con sector y usuarios sin
-# sector, mostrar indicadores y listar/exportar los clientes sin sector.
+# SECCIÓN 7: Panel de opciones del mapa, capas independientes y visor Pydeck
+# Sirve para mostrar los controles de mapa base (OpenStreetMap, Modo Oscuro,
+# Satélite, Vista Clara) y capas (Sectores, Usuarios con sector, Usuarios sin
+# sector), renderizar el mapa y listar/exportar los clientes sin sector.
 # ==============================================================================
 def _df_a_records_ligeros(df: pd.DataFrame) -> list[dict]:
     return df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
+
+
+def _resolver_estilo_mapa(estilo_seleccionado: str) -> tuple[str | None, bool]:
+    """Devuelve (map_style_url, es_oscuro) para pydeck."""
+    if estilo_seleccionado == "Modo Oscuro (CARTO)":
+        return "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json", True
+    if estilo_seleccionado == "Vista Clara":
+        return "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json", False
+    if estilo_seleccionado == "Satélite con Calles":
+        return "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json", False
+    # OpenStreetMap / estándar claro
+    return "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json", False
 
 
 @st.fragment
@@ -431,16 +492,29 @@ def render_visor_interactivo(
     sectores_data: list[dict],
     total_bd: int,
 ):
-    c_filtro, c_slider, c_mapa_estilo = st.columns([3, 2, 2])
+    c_busqueda, c_sector, c_radio = st.columns([3, 3, 2])
 
-    with c_filtro:
+    with c_busqueda:
         busqueda = st.text_input(
             "Buscar por cliente o predio_viv",
             placeholder="Buscar cliente o predio_viv...",
             label_visibility="collapsed",
         ).strip()
 
-    with c_slider:
+    sectores_disponibles = sorted(
+        {_limpiar_sector(item["sector"]) for item in sectores_data}
+        | {_limpiar_sector(x) for x in df_base["sector"].dropna().unique().tolist()}
+    )
+
+    with c_sector:
+        sector_seleccionado = st.selectbox(
+            "Filtrar por sector",
+            options=["Todos los sectores"] + sectores_disponibles,
+            index=0,
+            label_visibility="collapsed",
+        )
+
+    with c_radio:
         radio_punto = st.slider(
             "Radio (m)",
             min_value=2,
@@ -449,32 +523,31 @@ def render_visor_interactivo(
             label_visibility="collapsed",
         )
 
-    with c_mapa_estilo:
+    # Panel de opciones de mapa base y capas estilo captura de referencia
+    st.markdown('<div class="miaa-card">', unsafe_allow_html=True)
+    col_base, col_capas = st.columns([1.2, 1.8])
+
+    with col_base:
+        st.markdown('<div class="mapa-panel-titulo">Mapa Base</div>', unsafe_allow_html=True)
         estilo_mapa = st.radio(
-            "Mapa base",
-            options=["Mapa Claro", "Mapa Negro"],
+            "Estilo de mapa base",
+            options=[
+                "OpenStreetMap",
+                "Modo Oscuro (CARTO)",
+                "Satélite con Calles",
+                "Vista Clara",
+            ],
             index=0,
-            horizontal=True,
             label_visibility="collapsed",
         )
 
-    c_capa_1, c_capa_2, c_capa_3 = st.columns(3)
-    with c_capa_1:
-        mostrar_sectores = st.checkbox("Capa: Sectores hidráulicos", value=True)
-    with c_capa_2:
-        mostrar_con_sector = st.checkbox("Capa: Usuarios con sector", value=True)
-    with c_capa_3:
-        mostrar_sin_sector = st.checkbox("Capa: Usuarios sin sector", value=True)
+    with col_capas:
+        st.markdown('<div class="mapa-panel-titulo">Capas del Mapa</div>', unsafe_allow_html=True)
+        mostrar_sectores = st.checkbox("Polígonos Sectores (sectores_hidr)", value=True)
+        mostrar_con_sector = st.checkbox("Usuarios con sector", value=True)
+        mostrar_sin_sector = st.checkbox("Usuarios sin sector", value=True)
 
-    sectores_disponibles = sorted(
-        {_limpiar_sector(item["sector"]) for item in sectores_data}
-        | {_limpiar_sector(x) for x in df_base["sector"].dropna().unique().tolist()}
-    )
-    sector_seleccionado = st.selectbox(
-        "Filtrar por sector",
-        options=["Todos los sectores"] + sectores_disponibles,
-        index=0,
-    )
+    st.markdown("</div>", unsafe_allow_html=True)
 
     if sector_seleccionado != "Todos los sectores":
         poligonos_visibles = [
@@ -495,8 +568,16 @@ def render_visor_interactivo(
     else:
         df_filtrado = df_sect[["cliente", "predio_viv", "sector", "lon", "lat"]]
 
-    df_con_sector = df_filtrado[df_filtrado["sector"] != "Sin sector"] if mostrar_con_sector else df_filtrado.iloc[0:0]
-    df_sin_sector = df_filtrado[df_filtrado["sector"] == "Sin sector"] if mostrar_sin_sector else df_filtrado.iloc[0:0]
+    df_con_sector = (
+        df_filtrado[df_filtrado["sector"] != "Sin sector"]
+        if mostrar_con_sector
+        else df_filtrado.iloc[0:0]
+    )
+    df_sin_sector = (
+        df_filtrado[df_filtrado["sector"] == "Sin sector"]
+        if mostrar_sin_sector
+        else df_filtrado.iloc[0:0]
+    )
 
     puntos_visibles_total = len(df_con_sector) + len(df_sin_sector)
     sin_sector_global = int((df_base["sector"] == "Sin sector").sum()) if not df_base.empty else 0
@@ -528,80 +609,77 @@ def render_visor_interactivo(
         pitch=0,
     )
 
-    es_mapa_negro = estilo_mapa == "Mapa Negro"
-    map_style_url = (
-        "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
-        if es_mapa_negro
-        else "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
-    )
-
-    color_borde_sector = [0, 229, 255, 220] if es_mapa_negro else [0, 119, 182, 220]
-    color_relleno_sector = [0, 212, 255, 35] if es_mapa_negro else [0, 119, 182, 28]
-    color_borde_punto = [255, 255, 255, 200] if es_mapa_negro else [15, 23, 42, 160]
+    map_style_url, es_oscuro = _resolver_estilo_mapa(estilo_mapa)
+    color_borde_sector = [0, 229, 255, 220] if es_oscuro else [15, 76, 129, 220]
+    color_relleno_sector = [0, 212, 255, 35] if es_oscuro else [2, 132, 199, 32]
+    color_borde_punto = [255, 255, 255, 210] if es_oscuro else [15, 23, 42, 170]
 
     layers = []
 
     if mostrar_sectores and poligonos_visibles:
-        capa_sectores = pdk.Layer(
-            "PolygonLayer",
-            data=poligonos_visibles,
-            get_polygon="polygon",
-            get_fill_color=color_relleno_sector,
-            get_line_color=color_borde_sector,
-            line_width_min_pixels=1.5,
-            stroked=True,
-            filled=True,
-            extruded=False,
-            pickable=True,
-            auto_highlight=True,
-            highlight_color=[195, 0, 255, 85],
+        layers.append(
+            pdk.Layer(
+                "PolygonLayer",
+                data=poligonos_visibles,
+                get_polygon="polygon",
+                get_fill_color=color_relleno_sector,
+                get_line_color=color_borde_sector,
+                line_width_min_pixels=1.8,
+                stroked=True,
+                filled=True,
+                extruded=False,
+                pickable=True,
+                auto_highlight=True,
+                highlight_color=[195, 0, 255, 85],
+            )
         )
-        layers.append(capa_sectores)
 
     if mostrar_con_sector and not df_con_sector.empty:
-        capa_con_sector = pdk.Layer(
-            "ScatterplotLayer",
-            data=_df_a_records_ligeros(df_con_sector),
-            get_position=["lon", "lat"],
-            get_fill_color=[0, 200, 100, 190] if not es_mapa_negro else [0, 255, 136, 185],
-            get_line_color=color_borde_punto,
-            get_radius=radio_punto,
-            radius_min_pixels=2,
-            radius_max_pixels=14,
-            pickable=True,
-            auto_highlight=True,
-            highlight_color=[255, 215, 0, 255],
+        layers.append(
+            pdk.Layer(
+                "ScatterplotLayer",
+                data=_df_a_records_ligeros(df_con_sector),
+                get_position=["lon", "lat"],
+                get_fill_color=[0, 255, 136, 190] if es_oscuro else [16, 185, 129, 200],
+                get_line_color=color_borde_punto,
+                get_radius=radio_punto,
+                radius_min_pixels=2,
+                radius_max_pixels=14,
+                pickable=True,
+                auto_highlight=True,
+                highlight_color=[255, 215, 0, 255],
+            )
         )
-        layers.append(capa_con_sector)
 
     if mostrar_sin_sector and not df_sin_sector.empty:
-        capa_sin_sector = pdk.Layer(
-            "ScatterplotLayer",
-            data=_df_a_records_ligeros(df_sin_sector),
-            get_position=["lon", "lat"],
-            get_fill_color=[225, 29, 72, 230],
-            get_line_color=[255, 255, 255, 230],
-            get_radius=radio_punto + 1,
-            radius_min_pixels=3,
-            radius_max_pixels=16,
-            pickable=True,
-            auto_highlight=True,
-            highlight_color=[255, 215, 0, 255],
+        layers.append(
+            pdk.Layer(
+                "ScatterplotLayer",
+                data=_df_a_records_ligeros(df_sin_sector),
+                get_position=["lon", "lat"],
+                get_fill_color=[225, 29, 72, 235],
+                get_line_color=[255, 255, 255, 235],
+                get_radius=radio_punto + 1,
+                radius_min_pixels=3,
+                radius_max_pixels=16,
+                pickable=True,
+                auto_highlight=True,
+                highlight_color=[255, 215, 0, 255],
+            )
         )
-        layers.append(capa_sin_sector)
 
     tooltip = {
         "html": (
             "<div style='font-family: Segoe UI, sans-serif; padding: 6px;'>"
-            "<b style='color: #00d4ff;'>sector:</b> {sector}<br/>"
-            "<b style='color: #00ff88;'>cliente:</b> {cliente}<br/>"
-            "<b style='color: #ffd700;'>predio_viv:</b> {predio_viv}"
+            "<b style='color: #38bdf8;'>sector:</b> {sector}<br/>"
+            "<b style='color: #34d399;'>cliente:</b> {cliente}<br/>"
+            "<b style='color: #fbbf24;'>predio_viv:</b> {predio_viv}"
             "</div>"
         ),
         "style": {
-            "backgroundColor": "#081421",
+            "backgroundColor": "#0f172a",
             "color": "#ffffff",
-            "border": "1px solid #00d4ff",
+            "border": "1px solid #38bdf8",
             "borderRadius": "6px",
         },
     }
@@ -613,7 +691,7 @@ def render_visor_interactivo(
         tooltip=tooltip,
     )
 
-    st.pydeck_chart(deck, use_container_width=True, height=700)
+    st.pydeck_chart(deck, use_container_width=True, height=680)
 
     df_sin_sec_tabla = df_base[df_base["sector"] == "Sin sector"][
         ["cliente", "predio_viv", "sector", "lon", "lat"]
@@ -632,16 +710,21 @@ def render_visor_interactivo(
 
 
 # ==============================================================================
-# SECCIÓN 8: Encabezado con Logo MIAA, Sidebar, ejecución y renderizado principal
-# Sirve para mostrar el logotipo institucional de MIAA, gestionar los controles
-# laterales (volumen de consulta, sincronizar sector_hidr en PostgreSQL y recargar)
-# y dibujar el visor interactivo.
+# SECCIÓN 8: Encabezado MIAA, Sidebar, ejecución y renderizado principal
+# Sirve para mostrar el encabezado institucional con fecha actual, el logo de
+# MIAA en la barra lateral, los controles de carga y sincronización, y el mapa.
 # ==============================================================================
-col_logo, col_titulo = st.columns([1, 6], vertical_alignment="center")
-with col_logo:
-    st.image(LOGO_MIAA_URL, width=150)
-with col_titulo:
-    st.title("Mapa de Usuarios y Sectores — MIAA")
+fecha_actual_mx = datetime.now(ZoneInfo("America/Mexico_City")).strftime("%d/%m/%Y")
+
+st.markdown(
+    f"""
+    <div class="miaa-header-bar">
+        <div class="miaa-header-title">Mapa de Usuarios y Sectores — MIAA</div>
+        <div class="miaa-header-date">Actualizado al: {fecha_actual_mx}</div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
 if "forzar_bd" not in st.session_state:
     st.session_state.forzar_bd = False
