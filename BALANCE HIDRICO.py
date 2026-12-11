@@ -460,10 +460,10 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
 
 
 # ==============================================================================
-# SECCIÓN 7: Tarjetas KPI visuales y visor Pydeck sin color de relleno
+# SECCIÓN 7: Tarjetas KPI visuales y visor Pydeck con popup en polígonos
 # Sirve para mostrar los indicadores visuales, filtrar por sector, dibujar los
-# sectores sin relleno de color y los puntos de tamaño 3 en Pydeck, y listar o
-# exportar los clientes sin sector.
+# sectores sin relleno de color con popup/tooltip de información del sector y
+# puntos de tamaño 3 en Pydeck, y listar o exportar los clientes sin sector.
 # ==============================================================================
 def _render_kpi_cards(
     total_bd: int,
@@ -560,12 +560,24 @@ def render_visor_interactivo(
         poligonos_visibles = sectores_data
         df_filtrado = df_base[["cliente", "predio_viv", "sector", "lon", "lat"]]
 
+    conteo_por_sector = (
+        df_base["sector"].value_counts().to_dict() if not df_base.empty else {}
+    )
+    poligonos_con_info = [
+        {
+            "sector": item["sector"],
+            "polygon": item["polygon"],
+            "usuarios_sector": f"{int(conteo_por_sector.get(item['sector'], 0)):,}",
+        }
+        for item in poligonos_visibles
+    ]
+
     df_con_sector = df_filtrado[df_filtrado["sector"] != "Sin sector"]
     df_sin_sector = df_filtrado[df_filtrado["sector"] == "Sin sector"]
 
     puntos_visibles_total = len(df_con_sector) + len(df_sin_sector)
     sin_sector_global = int((df_base["sector"] == "Sin sector").sum()) if not df_base.empty else 0
-    poligonos_visibles_count = len(poligonos_visibles)
+    poligonos_visibles_count = len(poligonos_con_info)
 
     _render_kpi_cards(
         total_bd=total_bd,
@@ -574,7 +586,7 @@ def render_visor_interactivo(
         sin_sector_global=sin_sector_global,
     )
 
-    if puntos_visibles_total == 0 and not poligonos_visibles:
+    if puntos_visibles_total == 0 and not poligonos_con_info:
         st.warning("No hay capas o registros visibles con los filtros actuales.")
         return
 
@@ -600,10 +612,10 @@ def render_visor_interactivo(
 
     layers = []
 
-    if poligonos_visibles:
+    if poligonos_con_info:
         capa_sectores = pdk.Layer(
             "PolygonLayer",
-            data=poligonos_visibles,
+            data=poligonos_con_info,
             get_polygon="polygon",
             get_line_color=color_borde_sector,
             line_width_min_pixels=1.5,
@@ -650,8 +662,9 @@ def render_visor_interactivo(
 
     tooltip = {
         "html": (
-            "<div style='font-family: Segoe UI, sans-serif; padding: 6px;'>"
+            "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.4;'>"
             "<b style='color: #00d4ff;'>sector:</b> {sector}<br/>"
+            "<b style='color: #38bdf8;'>usuarios_sector:</b> {usuarios_sector}<br/>"
             "<b style='color: #00ff88;'>cliente:</b> {cliente}<br/>"
             "<b style='color: #ffd700;'>predio_viv:</b> {predio_viv}"
             "</div>"
@@ -690,16 +703,12 @@ def render_visor_interactivo(
 
 
 # ==============================================================================
-# SECCIÓN 8: Encabezado con Logo MIAA, Sidebar, ejecución y renderizado principal
-# Sirve para mostrar el logotipo institucional de MIAA, gestionar los controles
+# SECCIÓN 8: Título, Sidebar, ejecución y renderizado principal
+# Sirve para mostrar el título de la aplicación, gestionar los controles
 # laterales (volumen de consulta, sincronizar sector_hidr en PostgreSQL y recargar)
 # y dibujar el visor interactivo.
 # ==============================================================================
-col_logo, col_titulo = st.columns([1, 6], vertical_alignment="center")
-with col_logo:
-    st.image(LOGO_MIAA_URL, width=150)
-with col_titulo:
-    st.title("Mapa de Usuarios y Sectores — MIAA")
+st.title("Mapa de Usuarios y Sectores — MIAA")
 
 if "forzar_bd" not in st.session_state:
     st.session_state.forzar_bd = False
