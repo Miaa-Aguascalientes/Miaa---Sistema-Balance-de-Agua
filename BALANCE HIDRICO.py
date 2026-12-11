@@ -77,15 +77,14 @@ def cargar_usuarios_rapido(limite: int | None = None, forzar_bd: bool = False) -
     engine = get_engine()
     limit_sql = f"LIMIT {int(limite)}" if limite else ""
 
-    # Lee directamente el sector guardado en la columna "usuarios_miaa" por cliente
     query = text(
         f"""
         SELECT
             cliente::text AS cliente,
             predio_viv::text AS predio_viv,
             COALESCE(NULLIF(TRIM("usuarios_miaa"::text), ''), 'Sin sector') AS sector,
-            ST_X(ST_Transform(ST_Force2D(geom), 4326)) AS lon,
-            ST_Y(ST_Transform(ST_Force2D(geom), 4326)) AS lat
+            ROUND(ST_X(ST_Transform(ST_Force2D(geom), 4326))::numeric, 5) AS lon,
+            ROUND(ST_Y(ST_Transform(ST_Force2D(geom), 4326))::numeric, 5) AS lat
         FROM "Usuarios"."usuarios_miaa"
         WHERE geom IS NOT NULL
         {limit_sql};
@@ -108,8 +107,8 @@ def cargar_usuarios_rapido(limite: int | None = None, forzar_bd: bool = False) -
         df["lon"].between(-103.0, -101.5) & df["lat"].between(21.5, 22.5)
     ].reset_index(drop=True)
 
-    df["cliente"] = df["cliente"].fillna("Sin dato").str.strip()
-    df["predio_viv"] = df["predio_viv"].fillna("S/D").str.strip()
+    df["cliente"] = df["cliente"].fillna("").str.strip()
+    df["predio_viv"] = df["predio_viv"].fillna("").str.strip()
     df["sector"] = df["sector"].fillna("Sin sector").str.strip()
 
     try:
@@ -139,7 +138,7 @@ def cargar_sectores_rapido(forzar_bd: bool = False) -> list[dict]:
         """
         SELECT
             NULLIF(TRIM(sector::text), '') AS sector,
-            ST_AsGeoJSON(ST_Force2D(ST_Transform(geom, 4326))) AS geojson
+            ST_AsGeoJSON(ST_Force2D(ST_Transform(geom, 4326)), 5) AS geojson
         FROM "Sectorizacion"."sectores_hidr"
         WHERE geom IS NOT NULL
           AND NULLIF(TRIM(sector::text), '') IS NOT NULL;
@@ -177,6 +176,11 @@ def cargar_sectores_rapido(forzar_bd: bool = False) -> list[dict]:
         pass
 
     return features
+
+
+def _df_a_records_ligeros(df: pd.DataFrame) -> list[dict]:
+    # Evita columnas/tipos pesados al serializar hacia deck.gl
+    return df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
 
 
 @st.fragment
@@ -285,7 +289,7 @@ def render_visor_interactivo(df_base: pd.DataFrame, sectores_data: list[dict]):
     if not df_view.empty:
         capa_usuarios = pdk.Layer(
             "ScatterplotLayer",
-            data=df_view,
+            data=_df_a_records_ligeros(df_view),
             get_position=["lon", "lat"],
             get_fill_color=[0, 255, 136, 185],
             get_line_color=[255, 255, 255, 220],
