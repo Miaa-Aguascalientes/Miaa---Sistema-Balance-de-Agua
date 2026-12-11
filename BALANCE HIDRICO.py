@@ -1,7 +1,7 @@
 # ==============================================================================
 # SECCIÓN 1: Imports, configuración de página (tema claro y favicon), CSS y caché
 # Sirve para inicializar dependencias, configurar favicon y ancho completo, aplicar
-# el diseño claro tipo MIAA de las capturas y preparar .cache_miaa.
+# el diseño claro tipo MIAA y preparar la carpeta de caché en disco.
 # ==============================================================================
 import gzip
 import json
@@ -63,14 +63,6 @@ st.markdown(
         font-size: 0.82rem;
         color: #64748b;
     }
-    .miaa-card {
-        background-color: #ffffff;
-        border: 1px solid #e2e8f0;
-        border-radius: 10px;
-        padding: 14px 16px;
-        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
-        margin-bottom: 12px;
-    }
     div[data-testid="stMetric"] {
         background-color: #ffffff;
         border: 1px solid #e2e8f0;
@@ -89,22 +81,49 @@ st.markdown(
         font-size: 1.55rem !important;
         font-weight: 700 !important;
     }
-    .mapa-panel-flotante {
-        background: rgba(255, 255, 255, 0.95);
+    /* Panel flotante superpuesto en la esquina superior izquierda del mapa */
+    .mapa-overlay-anchor {
+        position: relative;
+        z-index: 20;
+        height: 0px;
+        overflow: visible;
+    }
+    .mapa-overlay-box {
+        position: absolute;
+        top: 52px;
+        left: 14px;
+        width: 270px;
+        background: rgba(255, 255, 255, 0.96);
         border: 1px solid #cbd5e1;
         border-radius: 8px;
-        padding: 10px 12px;
-        box-shadow: 0 4px 12px rgba(15, 23, 42, 0.14);
-        font-size: 0.84rem;
+        padding: 10px 12px 6px 12px;
+        box-shadow: 0 6px 18px rgba(15, 23, 42, 0.18);
+        font-size: 0.82rem;
         color: #1e293b;
+        pointer-events: auto;
     }
-    .mapa-panel-titulo {
+    .mapa-overlay-section {
         font-weight: 700;
         color: #0f172a;
-        font-size: 0.82rem;
-        margin-bottom: 6px;
+        font-size: 0.78rem;
+        text-transform: uppercase;
+        letter-spacing: 0.02em;
+        margin: 4px 0 4px 0;
+        padding-bottom: 2px;
         border-bottom: 1px solid #e2e8f0;
-        padding-bottom: 4px;
+    }
+    .mapa-overlay-box div[data-testid="stRadio"] > label,
+    .mapa-overlay-box div[data-testid="stCheckbox"] > label {
+        font-size: 0.80rem !important;
+        margin-bottom: 0.1rem !important;
+    }
+    .mapa-overlay-box div[data-testid="stRadio"] .st-c4,
+    .mapa-overlay-box div[data-testid="stRadio"] > div {
+        gap: 0.15rem !important;
+    }
+    .mapa-overlay-box div[data-testid="stCheckbox"] {
+        min-height: 1.5rem !important;
+        margin-bottom: 0.1rem !important;
     }
     </style>
     """,
@@ -465,10 +484,10 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
 
 
 # ==============================================================================
-# SECCIÓN 7: Panel de opciones del mapa, capas independientes y visor Pydeck
-# Sirve para mostrar los controles de mapa base (OpenStreetMap, Modo Oscuro,
-# Satélite, Vista Clara) y capas (Sectores, Usuarios con sector, Usuarios sin
-# sector), renderizar el mapa y listar/exportar los clientes sin sector.
+# SECCIÓN 7: Panel flotante dentro del mapa, capas y visor Pydeck
+# Sirve para colocar el control flotante de Mapa Base y Capas del Mapa encima
+# del lienzo del mapa, renderizar las capas seleccionadas, mostrar KPIs y
+# listar/exportar los clientes sin sector.
 # ==============================================================================
 def _df_a_records_ligeros(df: pd.DataFrame) -> list[dict]:
     return df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
@@ -482,7 +501,6 @@ def _resolver_estilo_mapa(estilo_seleccionado: str) -> tuple[str | None, bool]:
         return "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json", False
     if estilo_seleccionado == "Satélite con Calles":
         return "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json", False
-    # OpenStreetMap / estándar claro
     return "https://basemaps.cartocdn.com/gl/voyager-gl-style/style.json", False
 
 
@@ -523,31 +541,25 @@ def render_visor_interactivo(
             label_visibility="collapsed",
         )
 
-    # Panel de opciones de mapa base y capas estilo captura de referencia
-    st.markdown('<div class="miaa-card">', unsafe_allow_html=True)
-    col_base, col_capas = st.columns([1.2, 1.8])
-
-    with col_base:
-        st.markdown('<div class="mapa-panel-titulo">Mapa Base</div>', unsafe_allow_html=True)
-        estilo_mapa = st.radio(
-            "Estilo de mapa base",
-            options=[
-                "OpenStreetMap",
-                "Modo Oscuro (CARTO)",
-                "Satélite con Calles",
-                "Vista Clara",
-            ],
-            index=0,
-            label_visibility="collapsed",
-        )
-
-    with col_capas:
-        st.markdown('<div class="mapa-panel-titulo">Capas del Mapa</div>', unsafe_allow_html=True)
-        mostrar_sectores = st.checkbox("Polígonos Sectores (sectores_hidr)", value=True)
-        mostrar_con_sector = st.checkbox("Usuarios con sector", value=True)
-        mostrar_sin_sector = st.checkbox("Usuarios sin sector", value=True)
-
-    st.markdown("</div>", unsafe_allow_html=True)
+    # Ancla flotante para ubicar los controles de Mapa Base y Capas dentro del mapa
+    st.markdown('<div class="mapa-overlay-anchor"><div class="mapa-overlay-box">', unsafe_allow_html=True)
+    st.markdown('<div class="mapa-overlay-section">Mapa Base</div>', unsafe_allow_html=True)
+    estilo_mapa = st.radio(
+        "Estilo de mapa base",
+        options=[
+            "OpenStreetMap",
+            "Modo Oscuro (CARTO)",
+            "Satélite con Calles",
+            "Vista Clara",
+        ],
+        index=0,
+        label_visibility="collapsed",
+    )
+    st.markdown('<div class="mapa-overlay-section">Capas del Mapa</div>', unsafe_allow_html=True)
+    mostrar_sectores = st.checkbox("Polígonos Sectores (sectores_hidr)", value=True)
+    mostrar_con_sector = st.checkbox("Usuarios con sector", value=True)
+    mostrar_sin_sector = st.checkbox("Usuarios sin sector", value=True)
+    st.markdown("</div></div>", unsafe_allow_html=True)
 
     if sector_seleccionado != "Todos los sectores":
         poligonos_visibles = [
@@ -691,7 +703,7 @@ def render_visor_interactivo(
         tooltip=tooltip,
     )
 
-    st.pydeck_chart(deck, use_container_width=True, height=680)
+    st.pydeck_chart(deck, use_container_width=True, height=700)
 
     df_sin_sec_tabla = df_base[df_base["sector"] == "Sin sector"][
         ["cliente", "predio_viv", "sector", "lon", "lat"]
