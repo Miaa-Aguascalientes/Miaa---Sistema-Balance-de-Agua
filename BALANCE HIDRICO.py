@@ -498,10 +498,10 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
 
 
 # ==============================================================================
-# SECCIÓN 7: Tarjetas KPI visuales y mapa rápido en Canvas con control interno
-# Sirve para renderizar las tarjetas KPI visuales, dibujar todos los puntos en
-# un lienzo Canvas de Leaflet (evitando miles de nodos SVG lentos), mantener
-# el panel flotante dentro del mapa y listar/exportar clientes sin sector.
+# SECCIÓN 7: Tarjetas KPI visuales y mapa rápido en Canvas con botón de capas
+# Sirve para renderizar las tarjetas KPI visuales, dibujar los puntos en Canvas
+# de Leaflet, incluir el botón con ícono de capas apiladas que despliega/oculta
+# el panel de Mapa Base y Capas, y listar/exportar clientes sin sector.
 # ==============================================================================
 def _render_kpi_cards(
     total_bd: int,
@@ -677,20 +677,44 @@ def _construir_html_mapa_canvas(
     t_light_var = tile_light.get_name()
 
     panel_html = f"""
+    <div id="miaa-layer-toggle-btn" title="Capas y Mapa Base" onclick="miaaTogglePanel()" style="
+        position: fixed;
+        top: 12px;
+        right: 14px;
+        width: 38px;
+        height: 38px;
+        z-index: 10000;
+        background: #ffffff;
+        border: 1px solid #cbd5e1;
+        border-radius: 6px;
+        box-shadow: 0 3px 10px rgba(15, 23, 42, 0.22);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        cursor: pointer;
+    ">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+            <polygon points="12,3 21,8 12,13 3,8" fill="#e2e8f0" stroke="#475569" stroke-width="1.6" stroke-linejoin="round"/>
+            <polyline points="3,12.5 12,17.5 21,12.5" fill="none" stroke="#475569" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+            <polyline points="3,17 12,22 21,17" fill="none" stroke="#334155" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+    </div>
+
     <div id="miaa-layer-control" style="
         position: fixed;
-        top: 64px;
-        left: 14px;
+        top: 56px;
+        right: 14px;
         z-index: 9999;
-        background: rgba(255, 255, 255, 0.96);
+        display: none;
+        background: rgba(255, 255, 255, 0.97);
         border: 1px solid #cbd5e1;
         border-radius: 6px;
         padding: 8px 12px;
-        box-shadow: 0 3px 10px rgba(15, 23, 42, 0.22);
+        box-shadow: 0 4px 14px rgba(15, 23, 42, 0.24);
         font-family: 'Segoe UI', sans-serif;
         font-size: 12px;
         color: #1e293b;
-        min-width: 215px;
+        min-width: 220px;
     ">
         <div style="font-weight: 700; margin-bottom: 4px; color: #0f172a;">Mapa Base</div>
         <label style="display:block; margin-bottom:2px; cursor:pointer;">
@@ -737,6 +761,12 @@ def _construir_html_mapa_canvas(
         var showSin = true;
         var canvas = document.getElementById("miaa-pts-canvas");
         var ctx = canvas.getContext("2d");
+
+        window.miaaTogglePanel = function() {{
+            var panel = document.getElementById("miaa-layer-control");
+            if (!panel) return;
+            panel.style.display = (panel.style.display === "none" || panel.style.display === "") ? "block" : "none";
+        }};
 
         function resizeAndRedraw() {{
             var rect = canvas.getBoundingClientRect();
