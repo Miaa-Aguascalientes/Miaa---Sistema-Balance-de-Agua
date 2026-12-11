@@ -460,10 +460,10 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
 
 
 # ==============================================================================
-# SECCIÓN 7: Tarjetas KPI visuales y visor Pydeck con popup en polígonos
-# Sirve para mostrar los indicadores visuales, filtrar por sector, dibujar los
-# sectores sin relleno de color con popup/tooltip de información del sector y
-# puntos de tamaño 3 en Pydeck, y listar o exportar los clientes sin sector.
+# SECCIÓN 7: Tarjetas KPI visuales y visor Pydeck con hover en todo el polígono
+# Sirve para mostrar los indicadores visuales, filtrar por sector, permitir que
+# el popup aparezca en cualquier punto interior o borde del polígono sin color
+# visible, dibujar puntos de tamaño 3 en Pydeck y exportar clientes sin sector.
 # ==============================================================================
 def _render_kpi_cards(
     total_bd: int,
@@ -529,8 +529,12 @@ def _render_kpi_cards(
     st.markdown(html_kpis, unsafe_allow_html=True)
 
 
-def _df_a_records_ligeros(df: pd.DataFrame) -> list[dict]:
-    return df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
+def _df_a_records_ligeros(df: pd.DataFrame, conteo_por_sector: dict[str, int]) -> list[dict]:
+    records = df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
+    for r in records:
+        r["usuarios_sector"] = f"{int(conteo_por_sector.get(r['sector'], 0)):,}"
+        r["es_usuario"] = "1"
+    return records
 
 
 @st.fragment
@@ -568,6 +572,9 @@ def render_visor_interactivo(
             "sector": item["sector"],
             "polygon": item["polygon"],
             "usuarios_sector": f"{int(conteo_por_sector.get(item['sector'], 0)):,}",
+            "cliente": "",
+            "predio_viv": "",
+            "es_usuario": "",
         }
         for item in poligonos_visibles
     ]
@@ -617,21 +624,22 @@ def render_visor_interactivo(
             "PolygonLayer",
             data=poligonos_con_info,
             get_polygon="polygon",
+            get_fill_color=[0, 0, 0, 0],
             get_line_color=color_borde_sector,
             line_width_min_pixels=1.5,
             stroked=True,
-            filled=False,
+            filled=True,
             extruded=False,
             pickable=True,
             auto_highlight=True,
-            highlight_color=[195, 0, 255, 85],
+            highlight_color=[0, 119, 182, 25],
         )
         layers.append(capa_sectores)
 
     if not df_con_sector.empty:
         capa_con_sector = pdk.Layer(
             "ScatterplotLayer",
-            data=_df_a_records_ligeros(df_con_sector),
+            data=_df_a_records_ligeros(df_con_sector, conteo_por_sector),
             get_position=["lon", "lat"],
             get_fill_color=[0, 200, 100, 190],
             get_line_color=color_borde_punto,
@@ -647,7 +655,7 @@ def render_visor_interactivo(
     if not df_sin_sector.empty:
         capa_sin_sector = pdk.Layer(
             "ScatterplotLayer",
-            data=_df_a_records_ligeros(df_sin_sector),
+            data=_df_a_records_ligeros(df_sin_sector, conteo_por_sector),
             get_position=["lon", "lat"],
             get_fill_color=[225, 29, 72, 230],
             get_line_color=[255, 255, 255, 230],
@@ -662,11 +670,13 @@ def render_visor_interactivo(
 
     tooltip = {
         "html": (
-            "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.4;'>"
+            "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.45;'>"
             "<b style='color: #00d4ff;'>sector:</b> {sector}<br/>"
-            "<b style='color: #38bdf8;'>usuarios_sector:</b> {usuarios_sector}<br/>"
-            "<b style='color: #00ff88;'>cliente:</b> {cliente}<br/>"
-            "<b style='color: #ffd700;'>predio_viv:</b> {predio_viv}"
+            "<b style='color: #38bdf8;'>usuarios_sector:</b> {usuarios_sector}"
+            "{% if es_usuario %}"
+            "<br/><b style='color: #00ff88;'>cliente:</b> {cliente}"
+            "<br/><b style='color: #ffd700;'>predio_viv:</b> {predio_viv}"
+            "{% endif %}"
             "</div>"
         ),
         "style": {
