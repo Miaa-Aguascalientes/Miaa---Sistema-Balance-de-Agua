@@ -532,15 +532,7 @@ def _render_kpi_cards(
 def _df_a_records_ligeros(df: pd.DataFrame, conteo_por_sector: dict[str, int]) -> list[dict]:
     records = df[["cliente", "predio_viv", "sector", "lon", "lat"]].to_dict(orient="records")
     for r in records:
-        total_sec = f"{int(conteo_por_sector.get(r['sector'], 0)):,}"
-        r["tooltip_html"] = (
-            "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.45;'>"
-            f"<b style='color: #00d4ff;'>sector:</b> {r['sector']}<br/>"
-            f"<b style='color: #38bdf8;'>usuarios_sector:</b> {total_sec}<br/>"
-            f"<b style='color: #00ff88;'>cliente:</b> {r['cliente']}<br/>"
-            f"<b style='color: #ffd700;'>predio_viv:</b> {r['predio_viv']}"
-            "</div>"
-        )
+        r["usuarios_sector"] = f"{int(conteo_por_sector.get(r['sector'], 0)):,}"
     return records
 
 
@@ -578,12 +570,7 @@ def render_visor_interactivo(
         {
             "sector": item["sector"],
             "polygon": item["polygon"],
-            "tooltip_html": (
-                "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.45;'>"
-                f"<b style='color: #00d4ff;'>sector:</b> {item['sector']}<br/>"
-                f"<b style='color: #38bdf8;'>usuarios_sector:</b> {int(conteo_por_sector.get(item['sector'], 0)):,}"
-                "</div>"
-            ),
+            "usuarios_sector": f"{int(conteo_por_sector.get(item['sector'], 0)):,}",
         }
         for item in poligonos_visibles
     ]
@@ -678,7 +665,12 @@ def render_visor_interactivo(
         layers.append(capa_sin_sector)
 
     tooltip = {
-        "html": "{tooltip_html}",
+        "html": (
+            "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.45;'>"
+            "<b style='color: #00d4ff;'>sector:</b> {sector}<br/>"
+            "<b style='color: #38bdf8;'>usuarios_sector:</b> {usuarios_sector}"
+            "</div>"
+        ),
         "style": {
             "backgroundColor": "#081421",
             "color": "#ffffff",
