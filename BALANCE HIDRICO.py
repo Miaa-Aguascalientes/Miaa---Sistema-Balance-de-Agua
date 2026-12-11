@@ -510,64 +510,61 @@ def _render_kpi_cards(
     sin_sector_count: int,
 ):
     """Dibuja 4 tarjetas KPI visuales con borde de color e ícono SVG a la izquierda."""
-    html_kpis = f"""
-    <div class="kpi-grid">
-        <div class="kpi-card" style="border-left-color: #0284c7;">
-            <div class="kpi-icon-box">
-                <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
-                    <circle cx="12" cy="12" r="9" stroke="#0284c7" stroke-width="2.4"/>
-                    <circle cx="12" cy="12" r="5" stroke="#0284c7" stroke-width="2.2"/>
-                    <circle cx="12" cy="12" r="2" fill="#0284c7"/>
-                </svg>
-            </div>
-            <div class="kpi-body">
-                <div class="kpi-label">TOTAL EN BD (USUARIOS_MIAA)</div>
-                <div class="kpi-value">{total_bd:,}</div>
-            </div>
-        </div>
-
-        <div class="kpi-card" style="border-left-color: #16a34a;">
-            <div class="kpi-icon-box">
-                <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
-                    <circle cx="12" cy="12" r="10" fill="#16a34a"/>
-                    <path d="M7.5 12.2L10.5 15.2L16.5 9.2" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-                </svg>
-            </div>
-            <div class="kpi-body">
-                <div class="kpi-label">TOTAL CARGADOS</div>
-                <div class="kpi-value">{total_cargados:,}</div>
-            </div>
-        </div>
-
-        <div class="kpi-card" style="border-left-color: #0d9488;">
-            <div class="kpi-icon-box">
-                <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
-                    <path d="M3 6L9 3.5L15 6L21 3.5V18L15 20.5L9 18L3 20.5V6Z" fill="#0d9488" fill-opacity="0.18" stroke="#0d9488" stroke-width="2" stroke-linejoin="round"/>
-                    <circle cx="12" cy="10.5" r="2.3" fill="#0d9488"/>
-                    <path d="M12 12.8C10.5 12.8 9.4 13.8 9.4 15.2H14.6C14.6 13.8 13.5 12.8 12 12.8Z" fill="#0d9488"/>
-                </svg>
-            </div>
-            <div class="kpi-body">
-                <div class="kpi-label">POLÍGONOS DE SECTOR</div>
-                <div class="kpi-value">{poligonos_visibles:,}</div>
-            </div>
-        </div>
-
-        <div class="kpi-card" style="border-left-color: #dc2626;">
-            <div class="kpi-icon-box">
-                <svg width="34" height="34" viewBox="0 0 24 24" fill="none">
-                    <path d="M12 3.5L21.5 19.5H2.5L12 3.5Z" fill="#dc2626" fill-opacity="0.14" stroke="#dc2626" stroke-width="2" stroke-linejoin="round"/>
-                    <rect x="11" y="9.5" width="2" height="5.2" rx="1" fill="#dc2626"/>
-                    <circle cx="12" cy="16.8" r="1.2" fill="#dc2626"/>
-                </svg>
-            </div>
-            <div class="kpi-body">
-                <div class="kpi-label">SIN SECTOR</div>
-                <div class="kpi-value">{sin_sector_count:,}</div>
-            </div>
-        </div>
-    </div>
-    """
+    html_kpis = (
+        '<div class="kpi-grid">'
+        '<div class="kpi-card" style="border-left-color: #0284c7;">'
+        '<div class="kpi-icon-box">'
+        '<svg width="34" height="34" viewBox="0 0 24 24" fill="none">'
+        '<circle cx="12" cy="12" r="9" stroke="#0284c7" stroke-width="2.4"/>'
+        '<circle cx="12" cy="12" r="5" stroke="#0284c7" stroke-width="2.2"/>'
+        '<circle cx="12" cy="12" r="2" fill="#0284c7"/>'
+        "</svg>"
+        "</div>"
+        '<div class="kpi-body">'
+        '<div class="kpi-label">TOTAL EN BD (USUARIOS_MIAA)</div>'
+        f'<div class="kpi-value">{total_bd:,}</div>'
+        "</div>"
+        "</div>"
+        '<div class="kpi-card" style="border-left-color: #16a34a;">'
+        '<div class="kpi-icon-box">'
+        '<svg width="34" height="34" viewBox="0 0 24 24" fill="none">'
+        '<circle cx="12" cy="12" r="10" fill="#16a34a"/>'
+        '<path d="M7.5 12.2L10.5 15.2L16.5 9.2" stroke="#ffffff" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>'
+        "</svg>"
+        "</div>"
+        '<div class="kpi-body">'
+        '<div class="kpi-label">TOTAL CARGADOS</div>'
+        f'<div class="kpi-value">{total_cargados:,}</div>'
+        "</div>"
+        "</div>"
+        '<div class="kpi-card" style="border-left-color: #0d9488;">'
+        '<div class="kpi-icon-box">'
+        '<svg width="34" height="34" viewBox="0 0 24 24" fill="none">'
+        '<path d="M3 6L9 3.5L15 6L21 3.5V18L15 20.5L9 18L3 20.5V6Z" fill="#0d9488" fill-opacity="0.18" stroke="#0d9488" stroke-width="2" stroke-linejoin="round"/>'
+        '<circle cx="12" cy="10.5" r="2.3" fill="#0d9488"/>'
+        '<path d="M12 12.8C10.5 12.8 9.4 13.8 9.4 15.2H14.6C14.6 13.8 13.5 12.8 12 12.8Z" fill="#0d9488"/>'
+        "</svg>"
+        "</div>"
+        '<div class="kpi-body">'
+        '<div class="kpi-label">POLÍGONOS DE SECTOR</div>'
+        f'<div class="kpi-value">{poligonos_visibles:,}</div>'
+        "</div>"
+        "</div>"
+        '<div class="kpi-card" style="border-left-color: #dc2626;">'
+        '<div class="kpi-icon-box">'
+        '<svg width="34" height="34" viewBox="0 0 24 24" fill="none">'
+        '<path d="M12 3.5L21.5 19.5H2.5L12 3.5Z" fill="#dc2626" fill-opacity="0.14" stroke="#dc2626" stroke-width="2" stroke-linejoin="round"/>'
+        '<rect x="11" y="9.5" width="2" height="5.2" rx="1" fill="#dc2626"/>'
+        '<circle cx="12" cy="16.8" r="1.2" fill="#dc2626"/>'
+        "</svg>"
+        "</div>"
+        '<div class="kpi-body">'
+        '<div class="kpi-label">SIN SECTOR</div>'
+        f'<div class="kpi-value">{sin_sector_count:,}</div>'
+        "</div>"
+        "</div>"
+        "</div>"
+    )
     st.markdown(html_kpis, unsafe_allow_html=True)
 
 
@@ -962,12 +959,7 @@ def render_visor_interactivo(
 fecha_actual_mx = datetime.now(ZoneInfo("America/Mexico_City")).strftime("%d/%m/%Y")
 
 st.markdown(
-    f"""
-    <div class="miaa-header-bar">
-        <div class="miaa-header-title">Mapa de Usuarios y Sectores — MIAA</div>
-        <div class="miaa-header-date">Actualizado al: {fecha_actual_mx}</div>
-    </div>
-    """,
+    f'<div class="miaa-header-bar"><div class="miaa-header-title">Mapa de Usuarios y Sectores — MIAA</div><div class="miaa-header-date">Actualizado al: {fecha_actual_mx}</div></div>',
     unsafe_allow_html=True,
 )
 
