@@ -460,10 +460,10 @@ def sincronizar_sector_hidr_en_tabla(df_con_sector: pd.DataFrame) -> int:
 
 
 # ==============================================================================
-# SECCIÓN 7: Tarjetas KPI visuales, selector de capas y visor Pydeck sin color
-# Sirve para mostrar los indicadores visuales, controlar mapa base y capas con
-# botón de capas apiladas, dibujar sectores sin relleno de color y puntos de
-# tamaño 3 en Pydeck, y listar/exportar clientes sin sector.
+# SECCIÓN 7: Tarjetas KPI visuales y visor Pydeck sin color de relleno
+# Sirve para mostrar los indicadores visuales, filtrar por sector, dibujar los
+# sectores sin relleno de color y los puntos de tamaño 3 en Pydeck, y listar o
+# exportar los clientes sin sector.
 # ==============================================================================
 def _render_kpi_cards(
     total_bd: int,
@@ -539,27 +539,6 @@ def render_visor_interactivo(
     sectores_data: list[dict],
     total_bd: int,
 ):
-    c_filtro, c_capas_btn = st.columns([6, 1], vertical_alignment="center")
-
-    with c_filtro:
-        busqueda = st.text_input(
-            "Buscar por cliente o predio_viv",
-            placeholder="Buscar cliente o predio_viv...",
-            label_visibility="collapsed",
-        ).strip()
-
-    with c_capas_btn:
-        with st.popover("🗂️ Capas", use_container_width=True):
-            estilo_mapa = st.radio(
-                "Mapa base",
-                options=["Mapa Claro", "Mapa Negro"],
-                index=0,
-            )
-            st.divider()
-            mostrar_sectores = st.checkbox("Sectores hidráulicos (contorno)", value=True)
-            mostrar_con_sector = st.checkbox("Usuarios con sector", value=True)
-            mostrar_sin_sector = st.checkbox("Usuarios sin sector", value=True)
-
     sectores_disponibles = sorted(
         {_limpiar_sector(item["sector"]) for item in sectores_data}
         | {_limpiar_sector(x) for x in df_base["sector"].dropna().unique().tolist()}
@@ -574,27 +553,19 @@ def render_visor_interactivo(
         poligonos_visibles = [
             item for item in sectores_data if item["sector"] == sector_seleccionado
         ]
-        df_sect = df_base[df_base["sector"] == sector_seleccionado]
+        df_filtrado = df_base[df_base["sector"] == sector_seleccionado][
+            ["cliente", "predio_viv", "sector", "lon", "lat"]
+        ]
     else:
         poligonos_visibles = sectores_data
-        df_sect = df_base
+        df_filtrado = df_base[["cliente", "predio_viv", "sector", "lon", "lat"]]
 
-    if busqueda:
-        b_lower = busqueda.lower()
-        mask = (
-            df_sect["cliente"].str.lower().str.contains(b_lower, na=False, regex=False)
-            | df_sect["predio_viv"].str.lower().str.contains(b_lower, na=False, regex=False)
-        )
-        df_filtrado = df_sect.loc[mask, ["cliente", "predio_viv", "sector", "lon", "lat"]]
-    else:
-        df_filtrado = df_sect[["cliente", "predio_viv", "sector", "lon", "lat"]]
-
-    df_con_sector = df_filtrado[df_filtrado["sector"] != "Sin sector"] if mostrar_con_sector else df_filtrado.iloc[0:0]
-    df_sin_sector = df_filtrado[df_filtrado["sector"] == "Sin sector"] if mostrar_sin_sector else df_filtrado.iloc[0:0]
+    df_con_sector = df_filtrado[df_filtrado["sector"] != "Sin sector"]
+    df_sin_sector = df_filtrado[df_filtrado["sector"] == "Sin sector"]
 
     puntos_visibles_total = len(df_con_sector) + len(df_sin_sector)
     sin_sector_global = int((df_base["sector"] == "Sin sector").sum()) if not df_base.empty else 0
-    poligonos_visibles_count = len(poligonos_visibles) if mostrar_sectores else 0
+    poligonos_visibles_count = len(poligonos_visibles)
 
     _render_kpi_cards(
         total_bd=total_bd,
@@ -603,15 +574,14 @@ def render_visor_interactivo(
         sin_sector_global=sin_sector_global,
     )
 
-    if puntos_visibles_total == 0 and (not mostrar_sectores or not poligonos_visibles):
+    if puntos_visibles_total == 0 and not poligonos_visibles:
         st.warning("No hay capas o registros visibles con los filtros actuales.")
         return
 
-    df_para_centro = pd.concat([df_con_sector, df_sin_sector], ignore_index=True)
-    if not df_para_centro.empty:
-        lat_centro = float(df_para_centro["lat"].mean())
-        lon_centro = float(df_para_centro["lon"].mean())
-        zoom_nivel = 15.0 if busqueda else (12.5 if (mostrar_sin_sector and not mostrar_con_sector) else 11.5)
+    if not df_filtrado.empty:
+        lat_centro = float(df_filtrado["lat"].mean())
+        lon_centro = float(df_filtrado["lon"].mean())
+        zoom_nivel = 12.5 if sector_seleccionado != "Todos los sectores" else 11.5
     else:
         lat_centro = 21.8853
         lon_centro = -102.2916
@@ -624,19 +594,13 @@ def render_visor_interactivo(
         pitch=0,
     )
 
-    es_mapa_negro = estilo_mapa == "Mapa Negro"
-    map_style_url = (
-        "https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json"
-        if es_mapa_negro
-        else "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
-    )
-
-    color_borde_sector = [0, 229, 255, 220] if es_mapa_negro else [0, 119, 182, 220]
-    color_borde_punto = [255, 255, 255, 200] if es_mapa_negro else [15, 23, 42, 160]
+    map_style_url = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
+    color_borde_sector = [0, 119, 182, 220]
+    color_borde_punto = [15, 23, 42, 160]
 
     layers = []
 
-    if mostrar_sectores and poligonos_visibles:
+    if poligonos_visibles:
         capa_sectores = pdk.Layer(
             "PolygonLayer",
             data=poligonos_visibles,
@@ -652,12 +616,12 @@ def render_visor_interactivo(
         )
         layers.append(capa_sectores)
 
-    if mostrar_con_sector and not df_con_sector.empty:
+    if not df_con_sector.empty:
         capa_con_sector = pdk.Layer(
             "ScatterplotLayer",
             data=_df_a_records_ligeros(df_con_sector),
             get_position=["lon", "lat"],
-            get_fill_color=[0, 200, 100, 190] if not es_mapa_negro else [0, 255, 136, 185],
+            get_fill_color=[0, 200, 100, 190],
             get_line_color=color_borde_punto,
             get_radius=3,
             radius_min_pixels=3,
@@ -668,7 +632,7 @@ def render_visor_interactivo(
         )
         layers.append(capa_con_sector)
 
-    if mostrar_sin_sector and not df_sin_sector.empty:
+    if not df_sin_sector.empty:
         capa_sin_sector = pdk.Layer(
             "ScatterplotLayer",
             data=_df_a_records_ligeros(df_sin_sector),
