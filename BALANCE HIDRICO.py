@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import pandas as pd
 import pydeck as pdk
+from psycopg2.extras import execute_values
 import streamlit as st
 from shapely.geometry import Point, shape
 from shapely.strtree import STRtree
@@ -706,23 +707,74 @@ def sincronizar_sector_hidr_en_tabla(
 
 
 # ==============================================================================
-# SECCIÓN 6B: Carga de archivo Excel hacia "Usuarios"."Padron" en PostgreSQL
-# Sirve para leer un archivo Excel, generar/actualizar el "fid" secuencial
-# (1..N) según los registros presentes en el Excel, normalizar los campos
-# según su tipo en PostgreSQL, fijar "Ultima actualizacion" con la fecha de
-# carga y subirlos en lotes hacia "Usuarios"."Padron".
+# SECCIÓN 6B: Carga de alto rendimiento de Excel hacia "Usuarios"."Padron"
+# Sirve para leer archivos grandes de Excel, generar el "fid" secuencial (1..N)
+# según las filas del Excel, normalizar columnas de forma vectorizada según el
+# tipo en PostgreSQL, actualizar "Ultima actualizacion" con la fecha de carga y
+# subir en bloques rápidos mediante psycopg2.extras.execute_values.
 # ==============================================================================
 def _normalizar_nombre_col(nombre: object) -> str:
     return " ".join(str(nombre or "").strip().split()).lower()
 
 
+def _detectar_motor_excel(filename: str) -> str:
+    ext = Path(filename).suffix.lower()
+    if ext == ".xls":
+        return "xlrd"
+    try:
+        import calamine  # noqa: F401
+        return "calamine"
+    except ImportError:
+        return "openpyxl"
+
+
+def _serie_a_int8(serie: pd.Series) -> pd.Series:
+    s = serie.astype(str).str.strip().str.replace(",", "", regex=False)
+    s = s.replace({"": np.nan, "nan": np.nan, "None": np.nan, "null": np.nan, "NaT": np.nan})
+    num = pd.to_numeric(s, errors="coerce").round()
+    return num.astype("Int64").astype(object).where(num.notna(), None)
+
+
+def _serie_a_float8(serie: pd.Series) -> pd.Series:
+    s = serie.astype(str).str.strip().str.replace(",", "", regex=False)
+    s = s.replace({"": np.nan, "nan": np.nan, "None": np.nan, "null": np.nan, "NaT": np.nan})
+    num = pd.to_numeric(s, errors="coerce")
+    return num.astype(float).astype(object).where(num.notna(), None)
+
+
+def _serie_a_date(serie: pd.Series) -> pd.Series:
+    fechas = pd.to_datetime(serie, errors="coerce", dayfirst=True)
+    fechas_date = fechas.dt.date
+    return fechas_date.astype(object).where(fechas.notna(), None)
+
+
+def _serie_a_varchar(serie: pd.Series) -> pd.Series:
+    if pd.api.types.is_integer_dtype(serie.dtype):
+        out = serie.astype("Int64").astype(str)
+        out = out.replace({"<NA>": None, "nan": None, "None": None})
+        return out.astype(object)
+    if pd.api.types.is_float_dtype(serie.dtype):
+        vals = serie.to_numpy(dtype=np.float64)
+        res = []
+        for v in vals:
+            if np.isnan(v):
+                res.append(None)
+            elif float(v).is_integer():
+                res.append(str(int(v)))
+            else:
+                res.append(str(v))
+        return pd.Series(res, index=serie.index, dtype=object)
+
+    s = serie.astype(str).str.strip()
+    mask_nulo = serie.isna() | s.str.lower().isin({"", "nan", "none", "null", "nat", "<na>"})
+    return s.astype(object).where(~mask_nulo, None)
+
+
 def preparar_df_padron_desde_excel(df_raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str], list[str]]:
     """
-    Alinea las columnas del Excel con PADRON_ESQUEMA_CAMPOS, genera el campo
-    "fid" consecutivamente (1..len(df_raw)) según los registros del Excel,
-    convierte cada columna al tipo esperado por PostgreSQL (int8, float8, date,
-    varchar) y asigna siempre la fecha actual (TZ_CDMX) a "Ultima actualizacion".
-    Retorna: (df_listo, columnas_encontradas, columnas_faltantes_en_excel)
+    Alinea las columnas del Excel con PADRON_ESQUEMA_CAMPOS de forma vectorizada,
+    genera "fid" (1..N) según las filas presentes en el Excel y fija
+    "Ultima actualizacion" con la fecha actual de carga (America/Mexico_City).
     """
     df_limpio = df_raw.reset_index(drop=True)
     n_filas = len(df_limpio)
@@ -739,14 +791,18 @@ def preparar_df_padron_desde_excel(df_raw: pd.DataFrame) -> tuple[pd.DataFrame, 
         if campo_pg == CAMPO_FID:
             columnas_encontradas.append(campo_pg)
             data_preparada[campo_pg] = pd.Series(
-                range(1, n_filas + 1), index=df_limpio.index, dtype="int64"
+                np.arange(1, n_filas + 1, dtype=np.int64),
+                index=df_limpio.index,
+                dtype=object,
             )
             continue
 
         if campo_pg == CAMPO_ULTIMA_ACTUALIZACION:
             columnas_encontradas.append(campo_pg)
             data_preparada[campo_pg] = pd.Series(
-                [fecha_actual_carga] * n_filas, index=df_limpio.index
+                [fecha_actual_carga] * n_filas,
+                index=df_limpio.index,
+                dtype=object,
             )
             continue
 
@@ -760,45 +816,15 @@ def preparar_df_padron_desde_excel(df_raw: pd.DataFrame) -> tuple[pd.DataFrame, 
         serie = df_limpio[col_excel]
 
         if tipo_pg == "int8":
-            s_limpia = serie.astype(str).str.strip().str.replace(",", "", regex=False)
-            s_limpia = s_limpia.replace({"": np.nan, "nan": np.nan, "None": np.nan, "null": np.nan, "NaT": np.nan})
-            num = pd.to_numeric(s_limpia, errors="coerce")
-            data_preparada[campo_pg] = num.apply(
-                lambda x: None if pd.isna(x) else int(round(float(x)))
-            )
-
+            data_preparada[campo_pg] = _serie_a_int8(serie)
         elif tipo_pg == "float8":
-            s_limpia = serie.astype(str).str.strip().str.replace(",", "", regex=False)
-            s_limpia = s_limpia.replace({"": np.nan, "nan": np.nan, "None": np.nan, "null": np.nan, "NaT": np.nan})
-            num = pd.to_numeric(s_limpia, errors="coerce")
-            data_preparada[campo_pg] = num.apply(
-                lambda x: None if pd.isna(x) else float(x)
-            )
-
+            data_preparada[campo_pg] = _serie_a_float8(serie)
         elif tipo_pg == "date":
-            fechas = pd.to_datetime(serie, errors="coerce", dayfirst=True)
-            data_preparada[campo_pg] = fechas.apply(
-                lambda d: None if pd.isna(d) else d.date()
-            )
+            data_preparada[campo_pg] = _serie_a_date(serie)
+        else:
+            data_preparada[campo_pg] = _serie_a_varchar(serie)
 
-        else:  # varchar
-            def _a_texto(v):
-                if v is None or (isinstance(v, float) and np.isnan(v)) or pd.isna(v):
-                    return None
-                if isinstance(v, (int, np.integer)):
-                    return str(int(v))
-                if isinstance(v, (float, np.floating)):
-                    if float(v).is_integer():
-                        return str(int(v))
-                    return str(v)
-                txt = str(v).strip()
-                if not txt or txt.lower() in {"nan", "none", "null", "nat"}:
-                    return None
-                return txt
-
-            data_preparada[campo_pg] = serie.apply(_a_texto)
-
-    df_out = pd.DataFrame(data_preparada)
+    df_out = pd.DataFrame(data_preparada, index=df_limpio.index)
     return df_out, columnas_encontradas, columnas_faltantes
 
 
@@ -814,61 +840,54 @@ def obtener_conteo_padron_bd() -> int:
 def subir_padron_a_postgres(
     df_preparado: pd.DataFrame,
     modo_carga: str = "Agregar (INSERT)",
-    tam_lote: int = 5_000,
+    tam_lote: int = 15_000,
     progreso_bar=None,
     estado_txt=None,
     consola_slot=None,
 ) -> int:
     """
-    Sube df_preparado a "Usuarios"."Padron" en lotes usando SQL parametrizado,
-    manteniendo "fid" correlativo (1..N) según los registros del Excel y
-    actualizando "Ultima actualizacion" con la fecha de carga.
-    Modos soportados:
-      - "Agregar (INSERT)"
-      - "Reemplazar tabla (TRUNCATE + INSERT)"
-      - "Actualizar o insertar por Cliente (UPSERT)"
+    Sube df_preparado a "Usuarios"."Padron" en lotes de alto rendimiento usando
+    psycopg2.extras.execute_values, asignando "fid" correlativo (1..N) según
+    las filas del Excel y actualizando "Ultima actualizacion" con la fecha de carga.
     """
     if df_preparado.empty:
         log_consola("El DataFrame preparado está vacío; no se subió nada.", "WARN")
         return 0
 
-    df_preparado = df_preparado.reset_index(drop=True).copy()
+    df_prep = df_preparado.reset_index(drop=True).copy()
+    n_filas = len(df_prep)
     fecha_carga = datetime.now(TZ_CDMX).date()
-    df_preparado[CAMPO_FID] = pd.Series(
-        range(1, len(df_preparado) + 1), index=df_preparado.index, dtype="int64"
+    df_prep[CAMPO_FID] = pd.Series(
+        np.arange(1, n_filas + 1, dtype=np.int64), index=df_prep.index, dtype=object
     )
-    df_preparado[CAMPO_ULTIMA_ACTUALIZACION] = fecha_carga
+    df_prep[CAMPO_ULTIMA_ACTUALIZACION] = pd.Series(
+        [fecha_carga] * n_filas, index=df_prep.index, dtype=object
+    )
 
-    columnas = list(df_preparado.columns)
+    columnas = list(df_prep.columns)
     cols_sql = ", ".join(f'"{c}"' for c in columnas)
-    params_sql = ", ".join(f":{f'c_{i}'}" for i in range(len(columnas)))
-    alias_cols = [f"c_{i}" for i in range(len(columnas))]
 
     if modo_carga == "Actualizar o insertar por Cliente (UPSERT)":
         if "Cliente" not in columnas:
             raise ValueError("Para usar UPSERT por 'Cliente', la columna 'Cliente' debe estar presente.")
         cols_update = [c for c in columnas if c != "Cliente"]
         set_clause = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in cols_update)
-        sql_upsert = (
+        sql_template = (
             f'INSERT INTO "{PADRON_SCHEMA}"."{PADRON_TABLE}" ({cols_sql}) '
-            f"VALUES ({params_sql}) "
-            f'ON CONFLICT ("Cliente") DO UPDATE SET {set_clause};'
+            f'VALUES %s ON CONFLICT ("Cliente") DO UPDATE SET {set_clause}'
         )
-        stmt = text(sql_upsert)
     else:
-        stmt = text(
+        sql_template = (
             f'INSERT INTO "{PADRON_SCHEMA}"."{PADRON_TABLE}" ({cols_sql}) '
-            f"VALUES ({params_sql});"
+            f"VALUES %s"
         )
 
-    registros = df_preparado.to_dict(orient="records")
-    total_filas = len(registros)
-    num_lotes = (total_filas + tam_lote - 1) // tam_lote
+    num_lotes = (n_filas + tam_lote - 1) // tam_lote
     t0 = time.perf_counter()
 
     log_consola(
-        f'Iniciando carga a "{PADRON_SCHEMA}"."{PADRON_TABLE}" ({modo_carga}) | '
-        f'fid: 1..{total_filas:,} | {CAMPO_ULTIMA_ACTUALIZACION}: {fecha_carga.strftime("%d/%m/%Y")} | '
+        f'Iniciando carga rápida a "{PADRON_SCHEMA}"."{PADRON_TABLE}" ({modo_carga}) | '
+        f'fid: 1..{n_filas:,} | {CAMPO_ULTIMA_ACTUALIZACION}: {fecha_carga.strftime("%d/%m/%Y")} | '
         f"{num_lotes} lote(s) de {tam_lote:,}.",
         "BD",
     )
@@ -882,51 +901,48 @@ def subir_padron_a_postgres(
     procesadas = 0
 
     with engine.begin() as conn:
-        if modo_carga == "Reemplazar tabla (TRUNCATE + INSERT)":
-            log_consola(
-                f'Ejecutando TRUNCATE en "{PADRON_SCHEMA}"."{PADRON_TABLE}"...',
-                "WARN",
-            )
-            conn.execute(
-                text(f'TRUNCATE TABLE "{PADRON_SCHEMA}"."{PADRON_TABLE}" RESTART IDENTITY;')
-            )
-
-        for idx_lote, inicio in enumerate(range(0, total_filas, tam_lote), start=1):
-            lote_rows = registros[inicio : inicio + tam_lote]
-            payload = []
-            for row in lote_rows:
-                item_params = {}
-                for i, col_name in enumerate(columnas):
-                    item_params[alias_cols[i]] = row.get(col_name, None)
-                payload.append(item_params)
-
-            t_lote = time.perf_counter()
-            conn.execute(stmt, payload)
-            procesadas += len(lote_rows)
-            dt_lote = time.perf_counter() - t_lote
-
-            pct = min(1.0, procesadas / total_filas)
-            if progreso_bar is not None:
-                progreso_bar.progress(pct)
-            if estado_txt is not None:
-                estado_txt.text(
-                    f"Lote {idx_lote}/{num_lotes} — {procesadas:,}/{total_filas:,} filas ({pct*100:.1f}%)"
+        raw_conn = conn.connection
+        with raw_conn.cursor() as cur:
+            if modo_carga == "Reemplazar tabla (TRUNCATE + INSERT)":
+                log_consola(
+                    f'Ejecutando TRUNCATE en "{PADRON_SCHEMA}"."{PADRON_TABLE}"...',
+                    "WARN",
+                )
+                cur.execute(
+                    f'TRUNCATE TABLE "{PADRON_SCHEMA}"."{PADRON_TABLE}" RESTART IDENTITY;'
                 )
 
-            log_consola(
-                f"Lote {idx_lote}/{num_lotes}: +{len(lote_rows):,} filas procesadas en {dt_lote:.2f}s "
-                f"(acumulado: {procesadas:,}).",
-                "BD",
-            )
-            if consola_slot is not None:
-                consola_slot.markdown(
-                    _construir_html_consola(st.session_state.consola_logs),
-                    unsafe_allow_html=True,
-                )
+            for idx_lote, inicio in enumerate(range(0, n_filas, tam_lote), start=1):
+                fin = min(inicio + tam_lote, n_filas)
+                bloque = df_prep.iloc[inicio:fin]
+                tuples_lote = [tuple(x) for x in bloque.itertuples(index=False, name=None)]
 
-        if modo_carga == "Reemplazar tabla (TRUNCATE + INSERT)" and CAMPO_FID in columnas:
-            conn.execute(
-                text(
+                t_lote = time.perf_counter()
+                execute_values(cur, sql_template, tuples_lote, page_size=tam_lote)
+                procesadas += len(tuples_lote)
+                dt_lote = time.perf_counter() - t_lote
+
+                pct = min(1.0, procesadas / n_filas)
+                if progreso_bar is not None:
+                    progreso_bar.progress(pct)
+                if estado_txt is not None:
+                    estado_txt.text(
+                        f"Lote {idx_lote}/{num_lotes} — {procesadas:,}/{n_filas:,} filas ({pct*100:.1f}%)"
+                    )
+
+                log_consola(
+                    f"Lote {idx_lote}/{num_lotes}: +{len(tuples_lote):,} filas insertadas en {dt_lote:.2f}s "
+                    f"(acumulado: {procesadas:,}).",
+                    "BD",
+                )
+                if consola_slot is not None:
+                    consola_slot.markdown(
+                        _construir_html_consola(st.session_state.consola_logs),
+                        unsafe_allow_html=True,
+                    )
+
+            if modo_carga == "Reemplazar tabla (TRUNCATE + INSERT)" and CAMPO_FID in columnas:
+                cur.execute(
                     f"""
                     SELECT setval(
                         pg_get_serial_sequence('"{PADRON_SCHEMA}"."{PADRON_TABLE}"', '{CAMPO_FID}'),
@@ -935,7 +951,6 @@ def subir_padron_a_postgres(
                     );
                     """
                 )
-            )
 
     dt_total = time.perf_counter() - t0
     log_consola(
@@ -992,28 +1007,36 @@ def render_pestana_subir_padron():
 
             tam_lote = st.select_slider(
                 "Tamaño de lote (filas por bloque)",
-                options=[1_000, 2_500, 5_000, 10_000],
-                value=5_000,
+                options=[5_000, 10_000, 15_000, 25_000],
+                value=15_000,
                 key="tam_lote_padron",
             )
 
             if archivo_excel is not None:
+                motor_excel = _detectar_motor_excel(archivo_excel.name)
                 try:
-                    excel_file = pd.ExcelFile(archivo_excel)
+                    excel_file = pd.ExcelFile(archivo_excel, engine=motor_excel)
                     hoja_sel = st.selectbox(
                         "Hoja del libro de Excel",
                         options=excel_file.sheet_names,
                         index=0,
                         key="hoja_excel_padron",
                     )
-                    df_raw = excel_file.parse(hoja_sel)
+                    with st.spinner(f"Leyendo hoja '{hoja_sel}' ({motor_excel})..."):
+                        df_raw = excel_file.parse(hoja_sel)
+                except ImportError as exc:
+                    st.error(
+                        f"Falta librería para leer Excel ({exc}). Instala `openpyxl` "
+                        "(y opcionalmente `python-calamine`) en tu entorno: `pip install openpyxl python-calamine`"
+                    )
+                    return
                 except Exception as exc:
                     st.error(f"Error al leer el archivo Excel: {exc}")
                     return
 
                 st.write(
-                    f"**Archivo:** `{archivo_excel.name}` | **Hoja:** `{hoja_sel}` | "
-                    f"**Filas leídas:** `{len(df_raw):,}` | **Columnas:** `{len(df_raw.columns)}`"
+                    f"**Archivo:** `{archivo_excel.name}` | **Motor:** `{motor_excel}` | "
+                    f"**Hoja:** `{hoja_sel}` | **Filas leídas:** `{len(df_raw):,}` | **Columnas:** `{len(df_raw.columns)}`"
                 )
 
                 df_prep, cols_ok, cols_faltantes = preparar_df_padron_desde_excel(df_raw)
@@ -1457,16 +1480,36 @@ def render_visor_interactivo(
             )
 
 
+def _asegurar_datos_mapa_cargados(limite: int | None, opcion_carga: str, forzar_bd: bool):
+    """Carga los datos del mapa únicamente cuando se solicita explícitamente."""
+    total_bd = obtener_total_usuarios_bd(forzar_bd=forzar_bd)
+    sectores_data = cargar_sectores(forzar_bd=forzar_bd)
+    df_usuarios = cargar_usuarios(
+        limite=limite,
+        forzar_bd=forzar_bd,
+        sectores_data=sectores_data,
+    )
+    st.session_state.mapa_datos_cargados = True
+    log_consola(
+        f"Datos del mapa listos ({opcion_carga}) -> {len(df_usuarios):,} usuarios cargados | {len(sectores_data):,} polígonos | Total BD: {total_bd:,}.",
+        "OK",
+    )
+    return total_bd, sectores_data, df_usuarios
+
+
 # ==============================================================================
-# SECCIÓN 8: Título, Sidebar, pestañas y renderizado principal
+# SECCIÓN 8: Título, Sidebar, pestañas y carga bajo demanda del mapa
 # Sirve para mostrar el título de la aplicación, gestionar los controles
-# laterales (volumen de consulta y recargar) y dibujar las pestañas operativas.
+# laterales y cargar la información del mapa solo cuando el usuario entra a
+# consultar o activar esa pestaña.
 # ==============================================================================
 _init_consola()
 st.title("Mapa de Usuarios y Sectores — MIAA")
 
 if "forzar_bd" not in st.session_state:
     st.session_state.forzar_bd = False
+if "mapa_datos_cargados" not in st.session_state:
+    st.session_state.mapa_datos_cargados = False
 
 with st.sidebar:
     st.image(LOGO_MIAA_URL, use_container_width=True)
@@ -1490,25 +1533,10 @@ with st.sidebar:
 
     btn_recargar = st.button("🔄 Recargar desde PostgreSQL", use_container_width=True)
 
-total_bd = obtener_total_usuarios_bd(forzar_bd=st.session_state.forzar_bd)
-sectores_data = cargar_sectores(forzar_bd=st.session_state.forzar_bd)
-df_usuarios = cargar_usuarios(
-    limite=limites[opcion_carga],
-    forzar_bd=st.session_state.forzar_bd,
-    sectores_data=sectores_data,
-)
-
-log_consola(
-    f"Datos listos ({opcion_carga}) -> {len(df_usuarios):,} usuarios cargados | {len(sectores_data):,} polígonos | Total BD: {total_bd:,}.",
-    "OK",
-)
-
-if st.session_state.forzar_bd:
-    st.session_state.forzar_bd = False
-
 if btn_recargar:
     log_consola("Forzando recarga directa desde PostgreSQL y limpiando caché...", "WARN")
     st.session_state.forzar_bd = True
+    st.session_state.mapa_datos_cargados = True
     st.cache_data.clear()
     st.rerun()
 
@@ -1523,4 +1551,25 @@ with tab_padron:
     render_pestana_subir_padron()
 
 with tab_mapa:
-    render_visor_interactivo(df_usuarios, sectores_data, total_bd)
+    if not st.session_state.mapa_datos_cargados:
+        st.info(
+            "La información del mapa y sectores no se carga al inicio para ahorrar recursos. "
+            "Haz clic en el botón de abajo cuando vayas a usar esta pestaña."
+        )
+        if st.button(
+            "🗺️ Cargar información del Mapa y Sectores",
+            type="primary",
+            key="btn_cargar_datos_mapa",
+        ):
+            st.session_state.mapa_datos_cargados = True
+            st.rerun()
+    else:
+        forzar_flag = st.session_state.forzar_bd
+        total_bd, sectores_data, df_usuarios = _asegurar_datos_mapa_cargados(
+            limite=limites[opcion_carga],
+            opcion_carga=opcion_carga,
+            forzar_bd=forzar_flag,
+        )
+        if st.session_state.forzar_bd:
+            st.session_state.forzar_bd = False
+        render_visor_interactivo(df_usuarios, sectores_data, total_bd)
