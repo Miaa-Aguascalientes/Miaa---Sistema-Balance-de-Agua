@@ -8,9 +8,3 @@ shapely
 openpyxl
 python-calamine
 xlrd
-mysql-connector-python
-streamlit-folium
-folium
-plotly
-streamlit-autorefresh
-bcrypt
