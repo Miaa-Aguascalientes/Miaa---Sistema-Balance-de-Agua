@@ -1075,11 +1075,11 @@ def subir_padron_a_postgres(
         progreso_bar.progress(0.0)
     if estado_txt is not None:
         estado_txt.text(
-            f'Borrando información previa de {destino_copy} e iniciando carga ({num_lotes} lote(s))...'
+            f"Borrando información previa de {destino_copy} e iniciando carga ({num_lotes} lote(s))..."
         )
 
     log_consola(
-        f'Reemplazo total en {destino_copy}: TRUNCATE + COPY masivo | '
+        f"Reemplazo total en {destino_copy}: TRUNCATE + COPY masivo | "
         f'fid: 1..{n_filas:,} | {CAMPO_ULTIMA_ACTUALIZACION}: {fecha_carga.strftime("%d/%m/%Y")} | '
         f"{num_lotes} lote(s) de {tam_lote:,}.",
         "BD",
@@ -1161,13 +1161,8 @@ def subir_padron_a_postgres(
 
 
 def render_pestana_subir_padron():
+    _init_consola()
     st.subheader(f'Subir archivo Excel a "{PADRON_SCHEMA}"."{PADRON_TABLE}"')
-
-    if not _tiene_calamine():
-        st.caption(
-            "Tip de velocidad: instala `python-calamine` (`pip install python-calamine`) para leer "
-            "archivos `.xlsx` de 100+ MB mucho más rápido que `openpyxl`."
-        )
 
     col_info1, col_info2, col_info3 = st.columns(3)
     try:
@@ -1184,6 +1179,15 @@ def render_pestana_subir_padron():
         st.metric("Tabla destino", f'"{PADRON_SCHEMA}"."{PADRON_TABLE}"')
 
     col_izq, col_der = st.columns([2.2, 1], gap="medium")
+    consola_padron_slot = None
+    df_prep = None
+    cols_ok = []
+    cols_faltantes = []
+    motor_usado = ""
+    filas_raw = 0
+    hoja_sel = ""
+    archivo_excel = None
+    tam_lote = 25_000
 
     with col_izq:
         with st.container(border=True):
@@ -1207,79 +1211,34 @@ def render_pestana_subir_padron():
                     hojas = _listar_hojas_excel(raw_bytes, archivo_excel.name)
                 except Exception as exc:
                     st.error(f"Error al inspeccionar las hojas del archivo Excel: {exc}")
-                    return
+                    hojas = []
 
-                if not hojas:
-                    st.error("El archivo Excel no contiene hojas.")
-                    return
-
-                hoja_sel = st.selectbox(
-                    "Hoja del libro de Excel",
-                    options=hojas,
-                    index=0,
-                    key="hoja_excel_padron",
-                )
-
-                progreso_lectura = st.progress(0.0)
-                estado_lectura = st.empty()
-
-                try:
-                    df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw = (
-                        _obtener_padron_con_progreso(
-                            file_hash=file_hash,
-                            filename=archivo_excel.name,
-                            hoja=hoja_sel,
-                            raw_bytes=raw_bytes,
-                            progreso_bar=progreso_lectura,
-                            estado_txt=estado_lectura,
-                            consola_slot=consola_padron_slot,
-                        )
-                    )
-                except Exception as exc:
-                    st.error(f"Error al leer el archivo Excel: {exc}")
-                    return
-
-                st.write(
-                    f"**Archivo:** `{archivo_excel.name}` | **Motor:** `{motor_usado}` | "
-                    f"**Hoja:** `{hoja_sel}` | **Filas leídas:** `{filas_raw:,}` | **Columnas:** `{len(cols_ok)}`"
-                )
-
-                if cols_faltantes:
-                    st.warning(
-                        f"Columnas del esquema no encontradas en esta hoja ({len(cols_faltantes)}): "
-                        + ", ".join(f"`{c}`" for c in cols_faltantes)
-                    )
-                else:
-                    st.success(
-                        f"Todas las {len(cols_ok)} columnas coinciden con el esquema de `Padron` (`fid` asignado 1..{len(df_prep):,})."
+                if hojas:
+                    hoja_sel = st.selectbox(
+                        "Hoja del libro de Excel",
+                        options=hojas,
+                        index=0,
+                        key="hoja_excel_padron",
                     )
 
-                with st.expander("Ver vista previa de datos normalizados (primeras 20 filas)", expanded=True):
-                    st.dataframe(df_prep.head(20), use_container_width=True, height=280)
+                    progreso_lectura = st.progress(0.0)
+                    estado_lectura = st.empty()
 
-                progreso_subida = st.progress(0.0)
-                estado_subida = st.empty()
-
-                if st.button(
-                    "🚀 Subir Padrón a PostgreSQL",
-                    type="primary",
-                    use_container_width=True,
-                    key="btn_subir_padron_pg",
-                ):
                     try:
-                        subir_padron_a_postgres(
-                            df_preparado=df_prep,
-                            tam_lote=int(tam_lote),
-                            progreso_bar=progreso_subida,
-                            estado_txt=estado_subida,
-                            consola_slot=consola_padron_slot,
-                        )
-                        st.success(
-                            f'Proceso finalizado correctamente en "{PADRON_SCHEMA}"."{PADRON_TABLE}".'
+                        df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw = (
+                            _obtener_padron_con_progreso(
+                                file_hash=file_hash,
+                                filename=archivo_excel.name,
+                                hoja=hoja_sel,
+                                raw_bytes=raw_bytes,
+                                progreso_bar=progreso_lectura,
+                                estado_txt=estado_lectura,
+                                consola_slot=None,
+                            )
                         )
                     except Exception as exc:
-                        log_consola(f"Error al subir Padrón: {exc}", "WARN")
-                        st.error(f"Error durante la carga a PostgreSQL: {exc}")
+                        st.error(f"Error al leer el archivo Excel: {exc}")
+                        df_prep = None
 
     with col_der:
         consola_padron_slot = st.empty()
@@ -1296,6 +1255,50 @@ def render_pestana_subir_padron():
                 _construir_html_consola(st.session_state.consola_logs),
                 unsafe_allow_html=True,
             )
+
+    if archivo_excel is not None and df_prep is not None:
+        with col_izq:
+            st.write(
+                f"**Archivo:** `{archivo_excel.name}` | **Motor:** `{motor_usado}` | "
+                f"**Hoja:** `{hoja_sel}` | **Filas leídas:** `{filas_raw:,}` | **Columnas:** `{len(cols_ok)}`"
+            )
+
+            if cols_faltantes:
+                st.warning(
+                    f"Columnas del esquema no encontradas en esta hoja ({len(cols_faltantes)}): "
+                    + ", ".join(f"`{c}`" for c in cols_faltantes)
+                )
+            else:
+                st.success(
+                    f"Todas las {len(cols_ok)} columnas coinciden con el esquema de `Padron` (`fid` asignado 1..{len(df_prep):,})."
+                )
+
+            with st.expander("Ver vista previa de datos normalizados (primeras 20 filas)", expanded=True):
+                st.dataframe(df_prep.head(20), use_container_width=True, height=280)
+
+            progreso_subida = st.progress(0.0)
+            estado_subida = st.empty()
+
+            if st.button(
+                "🚀 Subir Padrón a PostgreSQL",
+                type="primary",
+                use_container_width=True,
+                key="btn_subir_padron_pg",
+            ):
+                try:
+                    subir_padron_a_postgres(
+                        df_preparado=df_prep,
+                        tam_lote=int(tam_lote),
+                        progreso_bar=progreso_subida,
+                        estado_txt=estado_subida,
+                        consola_slot=consola_padron_slot,
+                    )
+                    st.success(
+                        f'Proceso finalizado correctamente en "{PADRON_SCHEMA}"."{PADRON_TABLE}".'
+                    )
+                except Exception as exc:
+                    log_consola(f"Error al subir Padrón: {exc}", "WARN")
+                    st.error(f"Error durante la carga a PostgreSQL: {exc}")
 
 
 # ==============================================================================
