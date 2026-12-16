@@ -5,15 +5,18 @@
 # ==============================================================================
 from datetime import datetime
 import gzip
+import hashlib
+import importlib.util
+import io
 import json
 import pickle
 from pathlib import Path
 import time
 from zoneinfo import ZoneInfo
 import numpy as np
+import openpyxl
 import pandas as pd
 import pydeck as pdk
-from psycopg2.extras import execute_values
 import streamlit as st
 from shapely.geometry import Point, shape
 from shapely.strtree import STRtree
@@ -707,25 +710,72 @@ def sincronizar_sector_hidr_en_tabla(
 
 
 # ==============================================================================
-# SECCIÓN 6B: Carga de alto rendimiento de Excel hacia "Usuarios"."Padron"
-# Sirve para leer archivos grandes de Excel, generar el "fid" secuencial (1..N)
-# según las filas del Excel, normalizar columnas de forma vectorizada según el
-# tipo en PostgreSQL, actualizar "Ultima actualizacion" con la fecha de carga y
-# subir en bloques rápidos mediante psycopg2.extras.execute_values.
+# SECCIÓN 6B: Lectura ultra-rápida y carga masiva COPY hacia "Usuarios"."Padron"
+# Sirve para listar hojas sin cargar celdas, leer archivos Excel grandes usando
+# calamine o streaming openpyxl read_only, cachear el DataFrame normalizado por
+# hash de archivo+hoja, generar "fid" (1..N), actualizar "Ultima actualizacion"
+# con la fecha de carga y subir en bloque mediante PostgreSQL COPY FROM STDIN.
 # ==============================================================================
 def _normalizar_nombre_col(nombre: object) -> str:
     return " ".join(str(nombre or "").strip().split()).lower()
 
 
-def _detectar_motor_excel(filename: str) -> str:
+def _hash_bytes_archivo(raw_bytes: bytes) -> str:
+    return hashlib.sha256(raw_bytes).hexdigest()[:24]
+
+
+def _tiene_calamine() -> bool:
+    return importlib.util.find_spec("calamine") is not None
+
+
+def _listar_hojas_excel(raw_bytes: bytes, filename: str) -> list[str]:
+    ext = Path(filename).suffix.lower()
+    if ext == ".xlsx" and not _tiene_calamine():
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
+        try:
+            return list(wb.sheetnames)
+        finally:
+            wb.close()
+    engine = "xlrd" if ext == ".xls" else "calamine"
+    with pd.ExcelFile(io.BytesIO(raw_bytes), engine=engine) as xf:
+        return list(xf.sheet_names)
+
+
+def _leer_hoja_excel_rapido(raw_bytes: bytes, filename: str, hoja: str) -> tuple[pd.DataFrame, str]:
     ext = Path(filename).suffix.lower()
     if ext == ".xls":
-        return "xlrd"
+        df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=hoja, engine="xlrd")
+        return df, "xlrd"
+
+    if _tiene_calamine():
+        df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=hoja, engine="calamine")
+        return df, "calamine"
+
+    wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
     try:
-        import calamine  # noqa: F401
-        return "calamine"
-    except ImportError:
-        return "openpyxl"
+        ws = wb[hoja]
+        rows_iter = ws.iter_rows(values_only=True)
+        headers_raw = next(rows_iter, None)
+        if not headers_raw:
+            return pd.DataFrame(), "openpyxl-streaming"
+        headers = [
+            str(h).strip() if h is not None and str(h).strip() else f"col_{idx}"
+            for idx, h in enumerate(headers_raw)
+        ]
+        n_cols = len(headers)
+        data_rows = []
+        for r in rows_iter:
+            if r is None:
+                continue
+            if len(r) < n_cols:
+                r = list(r) + [None] * (n_cols - len(r))
+            elif len(r) > n_cols:
+                r = list(r[:n_cols])
+            if any(v is not None for v in r):
+                data_rows.append(r)
+        return pd.DataFrame.from_records(data_rows, columns=headers), "openpyxl-streaming"
+    finally:
+        wb.close()
 
 
 def _serie_a_int8(serie: pd.Series) -> pd.Series:
@@ -828,6 +878,56 @@ def preparar_df_padron_desde_excel(df_raw: pd.DataFrame) -> tuple[pd.DataFrame, 
     return df_out, columnas_encontradas, columnas_faltantes
 
 
+@st.cache_data(show_spinner=False)
+def _procesar_excel_cacheado(
+    file_hash: str, filename: str, hoja: str, raw_bytes: bytes
+) -> tuple[pd.DataFrame, list[str], list[str], str, int]:
+    _ = file_hash
+    t0 = time.perf_counter()
+    df_raw, motor_usado = _leer_hoja_excel_rapido(raw_bytes, filename, hoja)
+    filas_raw = len(df_raw)
+    df_prep, cols_ok, cols_faltantes = preparar_df_padron_desde_excel(df_raw)
+    dt = time.perf_counter() - t0
+    log_consola(
+        f"Archivo '{filename}' [{hoja}] leído con {motor_usado} en {dt:.2f}s: "
+        f"{len(df_prep):,} filas x {len(cols_ok)} columnas.",
+        "OK",
+    )
+    return df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw
+
+
+def _df_a_buffer_tsv_copy(bloque: pd.DataFrame) -> io.StringIO:
+    """Convierte un bloque de DataFrame a TSV compatible con PostgreSQL COPY."""
+    df_txt = pd.DataFrame(index=bloque.index)
+    for col in bloque.columns:
+        tipo_pg = PADRON_ESQUEMA_CAMPOS.get(col, "varchar")
+        serie = bloque[col]
+        if tipo_pg == "date":
+            s_fmt = serie.apply(
+                lambda d: "\\N" if d is None else d.isoformat()
+            )
+        elif tipo_pg in {"int8", "float8"}:
+            s_fmt = serie.apply(
+                lambda v: "\\N" if v is None else str(v)
+            )
+        else:
+            s_fmt = serie.apply(
+                lambda v: "\\N"
+                if v is None
+                else str(v)
+                .replace("\\", "\\\\")
+                .replace("\t", " ")
+                .replace("\r", " ")
+                .replace("\n", " ")
+            )
+        df_txt[col] = s_fmt
+
+    buf = io.StringIO()
+    df_txt.to_csv(buf, sep="\t", header=False, index=False, na_rep="\\N", lineterminator="\n")
+    buf.seek(0)
+    return buf
+
+
 def obtener_conteo_padron_bd() -> int:
     engine = get_engine()
     with engine.connect() as conn:
@@ -840,15 +940,15 @@ def obtener_conteo_padron_bd() -> int:
 def subir_padron_a_postgres(
     df_preparado: pd.DataFrame,
     modo_carga: str = "Agregar (INSERT)",
-    tam_lote: int = 15_000,
+    tam_lote: int = 25_000,
     progreso_bar=None,
     estado_txt=None,
     consola_slot=None,
 ) -> int:
     """
-    Sube df_preparado a "Usuarios"."Padron" en lotes de alto rendimiento usando
-    psycopg2.extras.execute_values, asignando "fid" correlativo (1..N) según
-    las filas del Excel y actualizando "Ultima actualizacion" con la fecha de carga.
+    Sube df_preparado a "Usuarios"."Padron" de forma masiva con PostgreSQL COPY,
+    asignando "fid" correlativo (1..N) según las filas del Excel y actualizando
+    "Ultima actualizacion" con la fecha de carga.
     """
     if df_preparado.empty:
         log_consola("El DataFrame preparado está vacío; no se subió nada.", "WARN")
@@ -866,27 +966,16 @@ def subir_padron_a_postgres(
 
     columnas = list(df_prep.columns)
     cols_sql = ", ".join(f'"{c}"' for c in columnas)
+    es_upsert = modo_carga == "Actualizar o insertar por Cliente (UPSERT)"
 
-    if modo_carga == "Actualizar o insertar por Cliente (UPSERT)":
-        if "Cliente" not in columnas:
-            raise ValueError("Para usar UPSERT por 'Cliente', la columna 'Cliente' debe estar presente.")
-        cols_update = [c for c in columnas if c != "Cliente"]
-        set_clause = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in cols_update)
-        sql_template = (
-            f'INSERT INTO "{PADRON_SCHEMA}"."{PADRON_TABLE}" ({cols_sql}) '
-            f'VALUES %s ON CONFLICT ("Cliente") DO UPDATE SET {set_clause}'
-        )
-    else:
-        sql_template = (
-            f'INSERT INTO "{PADRON_SCHEMA}"."{PADRON_TABLE}" ({cols_sql}) '
-            f"VALUES %s"
-        )
+    if es_upsert and "Cliente" not in columnas:
+        raise ValueError("Para usar UPSERT por 'Cliente', la columna 'Cliente' debe estar presente.")
 
     num_lotes = (n_filas + tam_lote - 1) // tam_lote
     t0 = time.perf_counter()
 
     log_consola(
-        f'Iniciando carga rápida a "{PADRON_SCHEMA}"."{PADRON_TABLE}" ({modo_carga}) | '
+        f'Iniciando COPY masivo a "{PADRON_SCHEMA}"."{PADRON_TABLE}" ({modo_carga}) | '
         f'fid: 1..{n_filas:,} | {CAMPO_ULTIMA_ACTUALIZACION}: {fecha_carga.strftime("%d/%m/%Y")} | '
         f"{num_lotes} lote(s) de {tam_lote:,}.",
         "BD",
@@ -912,14 +1001,24 @@ def subir_padron_a_postgres(
                     f'TRUNCATE TABLE "{PADRON_SCHEMA}"."{PADRON_TABLE}" RESTART IDENTITY;'
                 )
 
+            if es_upsert:
+                cur.execute(
+                    f'CREATE TEMP TABLE _tmp_padron_stage (LIKE "{PADRON_SCHEMA}"."{PADRON_TABLE}") ON COMMIT DROP;'
+                )
+                destino_copy = "_tmp_padron_stage"
+            else:
+                destino_copy = f'"{PADRON_SCHEMA}"."{PADRON_TABLE}"'
+
+            sql_copy = f"COPY {destino_copy} ({cols_sql}) FROM STDIN WITH (FORMAT text, NULL '\\N')"
+
             for idx_lote, inicio in enumerate(range(0, n_filas, tam_lote), start=1):
                 fin = min(inicio + tam_lote, n_filas)
                 bloque = df_prep.iloc[inicio:fin]
-                tuples_lote = [tuple(x) for x in bloque.itertuples(index=False, name=None)]
+                buf_tsv = _df_a_buffer_tsv_copy(bloque)
 
                 t_lote = time.perf_counter()
-                execute_values(cur, sql_template, tuples_lote, page_size=tam_lote)
-                procesadas += len(tuples_lote)
+                cur.copy_expert(sql_copy, buf_tsv)
+                procesadas += len(bloque)
                 dt_lote = time.perf_counter() - t_lote
 
                 pct = min(1.0, procesadas / n_filas)
@@ -931,7 +1030,7 @@ def subir_padron_a_postgres(
                     )
 
                 log_consola(
-                    f"Lote {idx_lote}/{num_lotes}: +{len(tuples_lote):,} filas insertadas en {dt_lote:.2f}s "
+                    f"Lote {idx_lote}/{num_lotes}: +{len(bloque):,} filas copiadas en {dt_lote:.2f}s "
                     f"(acumulado: {procesadas:,}).",
                     "BD",
                 )
@@ -940,6 +1039,15 @@ def subir_padron_a_postgres(
                         _construir_html_consola(st.session_state.consola_logs),
                         unsafe_allow_html=True,
                     )
+
+            if es_upsert:
+                cols_update = [c for c in columnas if c != "Cliente"]
+                set_clause = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in cols_update)
+                cur.execute(
+                    f'INSERT INTO "{PADRON_SCHEMA}"."{PADRON_TABLE}" ({cols_sql}) '
+                    f"SELECT {cols_sql} FROM _tmp_padron_stage "
+                    f'ON CONFLICT ("Cliente") DO UPDATE SET {set_clause};'
+                )
 
             if modo_carga == "Reemplazar tabla (TRUNCATE + INSERT)" and CAMPO_FID in columnas:
                 cur.execute(
@@ -969,6 +1077,12 @@ def subir_padron_a_postgres(
 
 def render_pestana_subir_padron():
     st.subheader(f'Subir archivo Excel a "{PADRON_SCHEMA}"."{PADRON_TABLE}"')
+
+    if not _tiene_calamine():
+        st.caption(
+            "Tip de velocidad: instala `python-calamine` (`pip install python-calamine`) para leer "
+            "archivos `.xlsx` de 100+ MB mucho más rápido que `openpyxl`."
+        )
 
     col_info1, col_info2, col_info3 = st.columns(3)
     try:
@@ -1006,40 +1120,47 @@ def render_pestana_subir_padron():
             )
 
             tam_lote = st.select_slider(
-                "Tamaño de lote (filas por bloque)",
-                options=[5_000, 10_000, 15_000, 25_000],
-                value=15_000,
+                "Tamaño de lote (filas por bloque COPY)",
+                options=[10_000, 25_000, 50_000, 100_000],
+                value=25_000,
                 key="tam_lote_padron",
             )
 
             if archivo_excel is not None:
-                motor_excel = _detectar_motor_excel(archivo_excel.name)
+                raw_bytes = archivo_excel.getvalue()
+                file_hash = _hash_bytes_archivo(raw_bytes)
                 try:
-                    excel_file = pd.ExcelFile(archivo_excel, engine=motor_excel)
-                    hoja_sel = st.selectbox(
-                        "Hoja del libro de Excel",
-                        options=excel_file.sheet_names,
-                        index=0,
-                        key="hoja_excel_padron",
-                    )
-                    with st.spinner(f"Leyendo hoja '{hoja_sel}' ({motor_excel})..."):
-                        df_raw = excel_file.parse(hoja_sel)
-                except ImportError as exc:
-                    st.error(
-                        f"Falta librería para leer Excel ({exc}). Instala `openpyxl` "
-                        "(y opcionalmente `python-calamine`) en tu entorno: `pip install openpyxl python-calamine`"
-                    )
+                    hojas = _listar_hojas_excel(raw_bytes, archivo_excel.name)
+                except Exception as exc:
+                    st.error(f"Error al inspeccionar las hojas del archivo Excel: {exc}")
                     return
+
+                if not hojas:
+                    st.error("El archivo Excel no contiene hojas.")
+                    return
+
+                hoja_sel = st.selectbox(
+                    "Hoja del libro de Excel",
+                    options=hojas,
+                    index=0,
+                    key="hoja_excel_padron",
+                )
+
+                try:
+                    with st.spinner(f"Leyendo y normalizando hoja '{hoja_sel}'..."):
+                        df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw = (
+                            _procesar_excel_cacheado(
+                                file_hash, archivo_excel.name, hoja_sel, raw_bytes
+                            )
+                        )
                 except Exception as exc:
                     st.error(f"Error al leer el archivo Excel: {exc}")
                     return
 
                 st.write(
-                    f"**Archivo:** `{archivo_excel.name}` | **Motor:** `{motor_excel}` | "
-                    f"**Hoja:** `{hoja_sel}` | **Filas leídas:** `{len(df_raw):,}` | **Columnas:** `{len(df_raw.columns)}`"
+                    f"**Archivo:** `{archivo_excel.name}` | **Motor:** `{motor_usado}` | "
+                    f"**Hoja:** `{hoja_sel}` | **Filas leídas:** `{filas_raw:,}` | **Columnas:** `{len(cols_ok)}`"
                 )
-
-                df_prep, cols_ok, cols_faltantes = preparar_df_padron_desde_excel(df_raw)
 
                 if cols_faltantes:
                     st.warning(
