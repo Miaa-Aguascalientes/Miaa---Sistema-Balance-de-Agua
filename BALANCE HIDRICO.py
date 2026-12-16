@@ -710,11 +710,12 @@ def sincronizar_sector_hidr_en_tabla(
 
 
 # ==============================================================================
-# SECCIÓN 6B: Lectura ultra-rápida y carga masiva COPY hacia "Usuarios"."Padron"
-# Sirve para listar hojas sin cargar celdas, leer archivos Excel grandes usando
-# calamine o streaming openpyxl read_only, cachear el DataFrame normalizado por
-# hash de archivo+hoja, generar "fid" (1..N), actualizar "Ultima actualizacion"
-# con la fecha de carga y subir en bloque mediante PostgreSQL COPY FROM STDIN.
+# SECCIÓN 6B: Lectura ultra-rápida y reemplazo total COPY hacia "Usuarios"."Padron"
+# Sirve para leer archivos Excel grandes usando calamine o streaming openpyxl
+# read_only, reportar barra de carga tanto en lectura como en subida, borrar
+# toda la información previa de "Usuarios"."Padron" (TRUNCATE) en cada carga,
+# generar "fid" (1..N), fijar "Ultima actualizacion" con la fecha de carga e
+# insertar todo el padrón actualizado en bloque con PostgreSQL COPY.
 # ==============================================================================
 def _normalizar_nombre_col(nombre: object) -> str:
     return " ".join(str(nombre or "").strip().split()).lower()
@@ -741,19 +742,38 @@ def _listar_hojas_excel(raw_bytes: bytes, filename: str) -> list[str]:
         return list(xf.sheet_names)
 
 
-def _leer_hoja_excel_rapido(raw_bytes: bytes, filename: str, hoja: str) -> tuple[pd.DataFrame, str]:
+def _leer_hoja_excel_rapido(
+    raw_bytes: bytes,
+    filename: str,
+    hoja: str,
+    progreso_bar=None,
+    estado_txt=None,
+) -> tuple[pd.DataFrame, str]:
     ext = Path(filename).suffix.lower()
     if ext == ".xls":
+        if progreso_bar is not None:
+            progreso_bar.progress(0.25)
+        if estado_txt is not None:
+            estado_txt.text(f"Leyendo hoja '{hoja}' con motor xlrd...")
         df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=hoja, engine="xlrd")
+        if progreso_bar is not None:
+            progreso_bar.progress(0.75)
         return df, "xlrd"
 
     if _tiene_calamine():
+        if progreso_bar is not None:
+            progreso_bar.progress(0.25)
+        if estado_txt is not None:
+            estado_txt.text(f"Leyendo hoja '{hoja}' con motor calamine...")
         df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=hoja, engine="calamine")
+        if progreso_bar is not None:
+            progreso_bar.progress(0.75)
         return df, "calamine"
 
     wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
     try:
         ws = wb[hoja]
+        max_r = max(int(ws.max_row or 0), 1)
         rows_iter = ws.iter_rows(values_only=True)
         headers_raw = next(rows_iter, None)
         if not headers_raw:
@@ -764,7 +784,7 @@ def _leer_hoja_excel_rapido(raw_bytes: bytes, filename: str, hoja: str) -> tuple
         ]
         n_cols = len(headers)
         data_rows = []
-        for r in rows_iter:
+        for idx_fila, r in enumerate(rows_iter, start=2):
             if r is None:
                 continue
             if len(r) < n_cols:
@@ -773,6 +793,18 @@ def _leer_hoja_excel_rapido(raw_bytes: bytes, filename: str, hoja: str) -> tuple
                 r = list(r[:n_cols])
             if any(v is not None for v in r):
                 data_rows.append(r)
+
+            if idx_fila % 25_000 == 0:
+                frac = min(0.70, 0.05 + 0.65 * (idx_fila / max_r))
+                if progreso_bar is not None:
+                    progreso_bar.progress(frac)
+                if estado_txt is not None:
+                    estado_txt.text(
+                        f"Leyendo filas de '{hoja}' (streaming): {len(data_rows):,} filas..."
+                    )
+
+        if progreso_bar is not None:
+            progreso_bar.progress(0.75)
         return pd.DataFrame.from_records(data_rows, columns=headers), "openpyxl-streaming"
     finally:
         wb.close()
@@ -820,7 +852,11 @@ def _serie_a_varchar(serie: pd.Series) -> pd.Series:
     return s.astype(object).where(~mask_nulo, None)
 
 
-def preparar_df_padron_desde_excel(df_raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str], list[str]]:
+def preparar_df_padron_desde_excel(
+    df_raw: pd.DataFrame,
+    progreso_bar=None,
+    estado_txt=None,
+) -> tuple[pd.DataFrame, list[str], list[str]]:
     """
     Alinea las columnas del Excel con PADRON_ESQUEMA_CAMPOS de forma vectorizada,
     genera "fid" (1..N) según las filas presentes en el Excel y fija
@@ -836,8 +872,18 @@ def preparar_df_padron_desde_excel(df_raw: pd.DataFrame) -> tuple[pd.DataFrame, 
     columnas_faltantes: list[str] = []
     data_preparada: dict[str, pd.Series] = {}
     fecha_actual_carga = datetime.now(TZ_CDMX).date()
+    total_campos = max(len(PADRON_ESQUEMA_CAMPOS), 1)
 
-    for campo_pg, tipo_pg in PADRON_ESQUEMA_CAMPOS.items():
+    for idx_campo, (campo_pg, tipo_pg) in enumerate(PADRON_ESQUEMA_CAMPOS.items(), start=1):
+        if idx_campo % 10 == 0 or idx_campo == total_campos:
+            frac = min(0.99, 0.75 + 0.24 * (idx_campo / total_campos))
+            if progreso_bar is not None:
+                progreso_bar.progress(frac)
+            if estado_txt is not None:
+                estado_txt.text(
+                    f"Normalizando esquema ({idx_campo}/{total_campos}): {campo_pg}..."
+                )
+
         if campo_pg == CAMPO_FID:
             columnas_encontradas.append(campo_pg)
             data_preparada[campo_pg] = pd.Series(
@@ -878,21 +924,75 @@ def preparar_df_padron_desde_excel(df_raw: pd.DataFrame) -> tuple[pd.DataFrame, 
     return df_out, columnas_encontradas, columnas_faltantes
 
 
-@st.cache_data(show_spinner=False)
-def _procesar_excel_cacheado(
-    file_hash: str, filename: str, hoja: str, raw_bytes: bytes
+def _obtener_padron_con_progreso(
+    file_hash: str,
+    filename: str,
+    hoja: str,
+    raw_bytes: bytes,
+    progreso_bar,
+    estado_txt,
+    consola_slot=None,
 ) -> tuple[pd.DataFrame, list[str], list[str], str, int]:
-    _ = file_hash
+    cache_key = f"{file_hash}::{hoja}"
+    if st.session_state.get("padron_cache_key") == cache_key and "padron_cache_payload" in st.session_state:
+        df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw = st.session_state.padron_cache_payload
+        if progreso_bar is not None:
+            progreso_bar.progress(1.0)
+        if estado_txt is not None:
+            estado_txt.text(
+                f"Listo en memoria: {len(df_prep):,} filas x {len(cols_ok)} columnas ({motor_usado})."
+            )
+        return df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw
+
     t0 = time.perf_counter()
-    df_raw, motor_usado = _leer_hoja_excel_rapido(raw_bytes, filename, hoja)
+    if progreso_bar is not None:
+        progreso_bar.progress(0.05)
+    if estado_txt is not None:
+        estado_txt.text(f"Iniciando lectura de '{filename}' — hoja '{hoja}'...")
+
+    df_raw, motor_usado = _leer_hoja_excel_rapido(
+        raw_bytes,
+        filename,
+        hoja,
+        progreso_bar=progreso_bar,
+        estado_txt=estado_txt,
+    )
     filas_raw = len(df_raw)
-    df_prep, cols_ok, cols_faltantes = preparar_df_padron_desde_excel(df_raw)
+
+    df_prep, cols_ok, cols_faltantes = preparar_df_padron_desde_excel(
+        df_raw,
+        progreso_bar=progreso_bar,
+        estado_txt=estado_txt,
+    )
+
     dt = time.perf_counter() - t0
+    if progreso_bar is not None:
+        progreso_bar.progress(1.0)
+    if estado_txt is not None:
+        estado_txt.text(
+            f"Lectura y normalización completadas en {dt:.2f}s ({len(df_prep):,} filas x {len(cols_ok)} columnas)."
+        )
+
+    st.session_state.padron_cache_key = cache_key
+    st.session_state.padron_cache_payload = (
+        df_prep,
+        cols_ok,
+        cols_faltantes,
+        motor_usado,
+        filas_raw,
+    )
+
     log_consola(
         f"Archivo '{filename}' [{hoja}] leído con {motor_usado} en {dt:.2f}s: "
         f"{len(df_prep):,} filas x {len(cols_ok)} columnas.",
         "OK",
     )
+    if consola_slot is not None:
+        consola_slot.markdown(
+            _construir_html_consola(st.session_state.consola_logs),
+            unsafe_allow_html=True,
+        )
+
     return df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw
 
 
@@ -939,16 +1039,15 @@ def obtener_conteo_padron_bd() -> int:
 
 def subir_padron_a_postgres(
     df_preparado: pd.DataFrame,
-    modo_carga: str = "Agregar (INSERT)",
     tam_lote: int = 25_000,
     progreso_bar=None,
     estado_txt=None,
     consola_slot=None,
 ) -> int:
     """
-    Sube df_preparado a "Usuarios"."Padron" de forma masiva con PostgreSQL COPY,
-    asignando "fid" correlativo (1..N) según las filas del Excel y actualizando
-    "Ultima actualizacion" con la fecha de carga.
+    Borra toda la información previa de "Usuarios"."Padron" (TRUNCATE) e inserta
+    toda la información del Excel en bloque con PostgreSQL COPY, asignando "fid"
+    correlativo (1..N) y fijando "Ultima actualizacion" con la fecha de carga.
     """
     if df_preparado.empty:
         log_consola("El DataFrame preparado está vacío; no se subió nada.", "WARN")
@@ -966,16 +1065,21 @@ def subir_padron_a_postgres(
 
     columnas = list(df_prep.columns)
     cols_sql = ", ".join(f'"{c}"' for c in columnas)
-    es_upsert = modo_carga == "Actualizar o insertar por Cliente (UPSERT)"
-
-    if es_upsert and "Cliente" not in columnas:
-        raise ValueError("Para usar UPSERT por 'Cliente', la columna 'Cliente' debe estar presente.")
+    destino_copy = f'"{PADRON_SCHEMA}"."{PADRON_TABLE}"'
+    sql_copy = f"COPY {destino_copy} ({cols_sql}) FROM STDIN WITH (FORMAT text, NULL '\\N')"
 
     num_lotes = (n_filas + tam_lote - 1) // tam_lote
     t0 = time.perf_counter()
 
+    if progreso_bar is not None:
+        progreso_bar.progress(0.0)
+    if estado_txt is not None:
+        estado_txt.text(
+            f'Borrando información previa de {destino_copy} e iniciando carga ({num_lotes} lote(s))...'
+        )
+
     log_consola(
-        f'Iniciando COPY masivo a "{PADRON_SCHEMA}"."{PADRON_TABLE}" ({modo_carga}) | '
+        f'Reemplazo total en {destino_copy}: TRUNCATE + COPY masivo | '
         f'fid: 1..{n_filas:,} | {CAMPO_ULTIMA_ACTUALIZACION}: {fecha_carga.strftime("%d/%m/%Y")} | '
         f"{num_lotes} lote(s) de {tam_lote:,}.",
         "BD",
@@ -992,24 +1096,7 @@ def subir_padron_a_postgres(
     with engine.begin() as conn:
         raw_conn = conn.connection
         with raw_conn.cursor() as cur:
-            if modo_carga == "Reemplazar tabla (TRUNCATE + INSERT)":
-                log_consola(
-                    f'Ejecutando TRUNCATE en "{PADRON_SCHEMA}"."{PADRON_TABLE}"...',
-                    "WARN",
-                )
-                cur.execute(
-                    f'TRUNCATE TABLE "{PADRON_SCHEMA}"."{PADRON_TABLE}" RESTART IDENTITY;'
-                )
-
-            if es_upsert:
-                cur.execute(
-                    f'CREATE TEMP TABLE _tmp_padron_stage (LIKE "{PADRON_SCHEMA}"."{PADRON_TABLE}") ON COMMIT DROP;'
-                )
-                destino_copy = "_tmp_padron_stage"
-            else:
-                destino_copy = f'"{PADRON_SCHEMA}"."{PADRON_TABLE}"'
-
-            sql_copy = f"COPY {destino_copy} ({cols_sql}) FROM STDIN WITH (FORMAT text, NULL '\\N')"
+            cur.execute(f"TRUNCATE TABLE {destino_copy} RESTART IDENTITY;")
 
             for idx_lote, inicio in enumerate(range(0, n_filas, tam_lote), start=1):
                 fin = min(inicio + tam_lote, n_filas)
@@ -1026,7 +1113,7 @@ def subir_padron_a_postgres(
                     progreso_bar.progress(pct)
                 if estado_txt is not None:
                     estado_txt.text(
-                        f"Lote {idx_lote}/{num_lotes} — {procesadas:,}/{n_filas:,} filas ({pct*100:.1f}%)"
+                        f"Subiendo a BD — Lote {idx_lote}/{num_lotes}: {procesadas:,}/{n_filas:,} filas ({pct*100:.1f}%)"
                     )
 
                 log_consola(
@@ -1040,29 +1127,27 @@ def subir_padron_a_postgres(
                         unsafe_allow_html=True,
                     )
 
-            if es_upsert:
-                cols_update = [c for c in columnas if c != "Cliente"]
-                set_clause = ", ".join(f'"{c}" = EXCLUDED."{c}"' for c in cols_update)
-                cur.execute(
-                    f'INSERT INTO "{PADRON_SCHEMA}"."{PADRON_TABLE}" ({cols_sql}) '
-                    f"SELECT {cols_sql} FROM _tmp_padron_stage "
-                    f'ON CONFLICT ("Cliente") DO UPDATE SET {set_clause};'
-                )
-
-            if modo_carga == "Reemplazar tabla (TRUNCATE + INSERT)" and CAMPO_FID in columnas:
+            if CAMPO_FID in columnas:
                 cur.execute(
                     f"""
                     SELECT setval(
-                        pg_get_serial_sequence('"{PADRON_SCHEMA}"."{PADRON_TABLE}"', '{CAMPO_FID}'),
-                        COALESCE((SELECT MAX("{CAMPO_FID}") FROM "{PADRON_SCHEMA}"."{PADRON_TABLE}"), 1),
+                        pg_get_serial_sequence('{destino_copy}', '{CAMPO_FID}'),
+                        COALESCE((SELECT MAX("{CAMPO_FID}") FROM {destino_copy}), 1),
                         true
                     );
                     """
                 )
 
     dt_total = time.perf_counter() - t0
+    if progreso_bar is not None:
+        progreso_bar.progress(1.0)
+    if estado_txt is not None:
+        estado_txt.text(
+            f"Carga completada en {dt_total:.2f}s: {procesadas:,} registros en {destino_copy}."
+        )
+
     log_consola(
-        f'Carga completada en {dt_total:.2f}s: {procesadas:,} registros enviados a "{PADRON_SCHEMA}"."{PADRON_TABLE}" '
+        f"Carga completada en {dt_total:.2f}s: {procesadas:,} registros enviados a {destino_copy} "
         f'(fid: 1..{procesadas:,} | Ultima actualizacion: {fecha_carga.strftime("%d/%m/%Y")}).',
         "OK",
     )
@@ -1108,17 +1193,6 @@ def render_pestana_subir_padron():
                 key="uploader_padron_excel",
             )
 
-            modo_carga = st.selectbox(
-                "Modo de escritura en PostgreSQL",
-                options=[
-                    "Agregar (INSERT)",
-                    "Reemplazar tabla (TRUNCATE + INSERT)",
-                    "Actualizar o insertar por Cliente (UPSERT)",
-                ],
-                index=0,
-                key="modo_carga_padron",
-            )
-
             tam_lote = st.select_slider(
                 "Tamaño de lote (filas por bloque COPY)",
                 options=[10_000, 25_000, 50_000, 100_000],
@@ -1146,13 +1220,21 @@ def render_pestana_subir_padron():
                     key="hoja_excel_padron",
                 )
 
+                progreso_lectura = st.progress(0.0)
+                estado_lectura = st.empty()
+
                 try:
-                    with st.spinner(f"Leyendo y normalizando hoja '{hoja_sel}'..."):
-                        df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw = (
-                            _procesar_excel_cacheado(
-                                file_hash, archivo_excel.name, hoja_sel, raw_bytes
-                            )
+                    df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw = (
+                        _obtener_padron_con_progreso(
+                            file_hash=file_hash,
+                            filename=archivo_excel.name,
+                            hoja=hoja_sel,
+                            raw_bytes=raw_bytes,
+                            progreso_bar=progreso_lectura,
+                            estado_txt=estado_lectura,
+                            consola_slot=consola_padron_slot,
                         )
+                    )
                 except Exception as exc:
                     st.error(f"Error al leer el archivo Excel: {exc}")
                     return
@@ -1175,8 +1257,8 @@ def render_pestana_subir_padron():
                 with st.expander("Ver vista previa de datos normalizados (primeras 20 filas)", expanded=True):
                     st.dataframe(df_prep.head(20), use_container_width=True, height=280)
 
-                progreso_bar = st.progress(0.0)
-                estado_txt = st.empty()
+                progreso_subida = st.progress(0.0)
+                estado_subida = st.empty()
 
                 if st.button(
                     "🚀 Subir Padrón a PostgreSQL",
@@ -1187,10 +1269,9 @@ def render_pestana_subir_padron():
                     try:
                         subir_padron_a_postgres(
                             df_preparado=df_prep,
-                            modo_carga=modo_carga,
                             tam_lote=int(tam_lote),
-                            progreso_bar=progreso_bar,
-                            estado_txt=estado_txt,
+                            progreso_bar=progreso_subida,
+                            estado_txt=estado_subida,
                             consola_slot=consola_padron_slot,
                         )
                         st.success(
