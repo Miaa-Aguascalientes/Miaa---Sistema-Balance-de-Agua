@@ -712,10 +712,10 @@ def sincronizar_sector_hidr_en_tabla(
 # ==============================================================================
 # SECCIÓN 6B: Lectura ultra-rápida y reemplazo total COPY hacia "Usuarios"."Padron"
 # Sirve para leer archivos Excel grandes usando calamine o streaming openpyxl
-# read_only, reportar barra de carga tanto en lectura como en subida, borrar
-# toda la información previa de "Usuarios"."Padron" (TRUNCATE) en cada carga,
-# generar "fid" (1..N), fijar "Ultima actualizacion" con la fecha de carga e
-# insertar todo el padrón actualizado en bloque con PostgreSQL COPY.
+# read_only, reportar barra de carga con porcentaje tanto en lectura como en
+# subida, borrar toda la información previa de "Usuarios"."Padron" (TRUNCATE)
+# en cada carga, generar "fid" (1..N), fijar "Ultima actualizacion" con la
+# fecha de carga e insertar todo el padrón actualizado en bloque con COPY.
 # ==============================================================================
 def _normalizar_nombre_col(nombre: object) -> str:
     return " ".join(str(nombre or "").strip().split()).lower()
@@ -727,6 +727,19 @@ def _hash_bytes_archivo(raw_bytes: bytes) -> str:
 
 def _tiene_calamine() -> bool:
     return importlib.util.find_spec("calamine") is not None
+
+
+def _actualizar_progreso(
+    progreso_bar,
+    estado_txt,
+    fraccion: float,
+    mensaje: str,
+):
+    pct = max(0.0, min(1.0, float(fraccion)))
+    if progreso_bar is not None:
+        progreso_bar.progress(pct, text=f"{pct * 100:.1f}%")
+    if estado_txt is not None:
+        estado_txt.text(mensaje)
 
 
 def _listar_hojas_excel(raw_bytes: bytes, filename: str) -> list[str]:
@@ -751,23 +764,23 @@ def _leer_hoja_excel_rapido(
 ) -> tuple[pd.DataFrame, str]:
     ext = Path(filename).suffix.lower()
     if ext == ".xls":
-        if progreso_bar is not None:
-            progreso_bar.progress(0.25)
-        if estado_txt is not None:
-            estado_txt.text(f"Leyendo hoja '{hoja}' con motor xlrd...")
+        _actualizar_progreso(
+            progreso_bar, estado_txt, 0.25, f"Leyendo hoja '{hoja}' con motor xlrd..."
+        )
         df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=hoja, engine="xlrd")
-        if progreso_bar is not None:
-            progreso_bar.progress(0.75)
+        _actualizar_progreso(
+            progreso_bar, estado_txt, 0.75, f"Hoja '{hoja}' leída. Normalizando columnas..."
+        )
         return df, "xlrd"
 
     if _tiene_calamine():
-        if progreso_bar is not None:
-            progreso_bar.progress(0.25)
-        if estado_txt is not None:
-            estado_txt.text(f"Leyendo hoja '{hoja}' con motor calamine...")
+        _actualizar_progreso(
+            progreso_bar, estado_txt, 0.25, f"Leyendo hoja '{hoja}' con motor calamine..."
+        )
         df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=hoja, engine="calamine")
-        if progreso_bar is not None:
-            progreso_bar.progress(0.75)
+        _actualizar_progreso(
+            progreso_bar, estado_txt, 0.75, f"Hoja '{hoja}' leída. Normalizando columnas..."
+        )
         return df, "calamine"
 
     wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), read_only=True, data_only=True)
@@ -796,15 +809,19 @@ def _leer_hoja_excel_rapido(
 
             if idx_fila % 25_000 == 0:
                 frac = min(0.70, 0.05 + 0.65 * (idx_fila / max_r))
-                if progreso_bar is not None:
-                    progreso_bar.progress(frac)
-                if estado_txt is not None:
-                    estado_txt.text(
-                        f"Leyendo filas de '{hoja}' (streaming): {len(data_rows):,} filas..."
-                    )
+                _actualizar_progreso(
+                    progreso_bar,
+                    estado_txt,
+                    frac,
+                    f"Leyendo filas de '{hoja}' (streaming): {len(data_rows):,} filas...",
+                )
 
-        if progreso_bar is not None:
-            progreso_bar.progress(0.75)
+        _actualizar_progreso(
+            progreso_bar,
+            estado_txt,
+            0.75,
+            f"Lectura de '{hoja}' completada ({len(data_rows):,} filas). Normalizando esquema...",
+        )
         return pd.DataFrame.from_records(data_rows, columns=headers), "openpyxl-streaming"
     finally:
         wb.close()
@@ -877,12 +894,12 @@ def preparar_df_padron_desde_excel(
     for idx_campo, (campo_pg, tipo_pg) in enumerate(PADRON_ESQUEMA_CAMPOS.items(), start=1):
         if idx_campo % 10 == 0 or idx_campo == total_campos:
             frac = min(0.99, 0.75 + 0.24 * (idx_campo / total_campos))
-            if progreso_bar is not None:
-                progreso_bar.progress(frac)
-            if estado_txt is not None:
-                estado_txt.text(
-                    f"Normalizando esquema ({idx_campo}/{total_campos}): {campo_pg}..."
-                )
+            _actualizar_progreso(
+                progreso_bar,
+                estado_txt,
+                frac,
+                f"Normalizando esquema ({idx_campo}/{total_campos}): {campo_pg}...",
+            )
 
         if campo_pg == CAMPO_FID:
             columnas_encontradas.append(campo_pg)
@@ -936,19 +953,21 @@ def _obtener_padron_con_progreso(
     cache_key = f"{file_hash}::{hoja}"
     if st.session_state.get("padron_cache_key") == cache_key and "padron_cache_payload" in st.session_state:
         df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw = st.session_state.padron_cache_payload
-        if progreso_bar is not None:
-            progreso_bar.progress(1.0)
-        if estado_txt is not None:
-            estado_txt.text(
-                f"Listo en memoria: {len(df_prep):,} filas x {len(cols_ok)} columnas ({motor_usado})."
-            )
+        _actualizar_progreso(
+            progreso_bar,
+            estado_txt,
+            1.0,
+            f"Listo en memoria: {len(df_prep):,} filas x {len(cols_ok)} columnas ({motor_usado}).",
+        )
         return df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw
 
     t0 = time.perf_counter()
-    if progreso_bar is not None:
-        progreso_bar.progress(0.05)
-    if estado_txt is not None:
-        estado_txt.text(f"Iniciando lectura de '{filename}' — hoja '{hoja}'...")
+    _actualizar_progreso(
+        progreso_bar,
+        estado_txt,
+        0.05,
+        f"Iniciando lectura de '{filename}' — hoja '{hoja}'...",
+    )
 
     df_raw, motor_usado = _leer_hoja_excel_rapido(
         raw_bytes,
@@ -966,12 +985,12 @@ def _obtener_padron_con_progreso(
     )
 
     dt = time.perf_counter() - t0
-    if progreso_bar is not None:
-        progreso_bar.progress(1.0)
-    if estado_txt is not None:
-        estado_txt.text(
-            f"Lectura y normalización completadas en {dt:.2f}s ({len(df_prep):,} filas x {len(cols_ok)} columnas)."
-        )
+    _actualizar_progreso(
+        progreso_bar,
+        estado_txt,
+        1.0,
+        f"Lectura y normalización completadas en {dt:.2f}s ({len(df_prep):,} filas x {len(cols_ok)} columnas).",
+    )
 
     st.session_state.padron_cache_key = cache_key
     st.session_state.padron_cache_payload = (
@@ -1071,12 +1090,12 @@ def subir_padron_a_postgres(
     num_lotes = (n_filas + tam_lote - 1) // tam_lote
     t0 = time.perf_counter()
 
-    if progreso_bar is not None:
-        progreso_bar.progress(0.0)
-    if estado_txt is not None:
-        estado_txt.text(
-            f"Borrando información previa de {destino_copy} e iniciando carga ({num_lotes} lote(s))..."
-        )
+    _actualizar_progreso(
+        progreso_bar,
+        estado_txt,
+        0.0,
+        f"Borrando información previa de {destino_copy} e iniciando carga ({num_lotes} lote(s))...",
+    )
 
     log_consola(
         f"Reemplazo total en {destino_copy}: TRUNCATE + COPY masivo | "
@@ -1109,12 +1128,12 @@ def subir_padron_a_postgres(
                 dt_lote = time.perf_counter() - t_lote
 
                 pct = min(1.0, procesadas / n_filas)
-                if progreso_bar is not None:
-                    progreso_bar.progress(pct)
-                if estado_txt is not None:
-                    estado_txt.text(
-                        f"Subiendo a BD — Lote {idx_lote}/{num_lotes}: {procesadas:,}/{n_filas:,} filas ({pct*100:.1f}%)"
-                    )
+                _actualizar_progreso(
+                    progreso_bar,
+                    estado_txt,
+                    pct,
+                    f"Subiendo a BD — Lote {idx_lote}/{num_lotes}: {procesadas:,}/{n_filas:,} filas",
+                )
 
                 log_consola(
                     f"Lote {idx_lote}/{num_lotes}: +{len(bloque):,} filas copiadas en {dt_lote:.2f}s "
@@ -1139,12 +1158,12 @@ def subir_padron_a_postgres(
                 )
 
     dt_total = time.perf_counter() - t0
-    if progreso_bar is not None:
-        progreso_bar.progress(1.0)
-    if estado_txt is not None:
-        estado_txt.text(
-            f"Carga completada en {dt_total:.2f}s: {procesadas:,} registros en {destino_copy}."
-        )
+    _actualizar_progreso(
+        progreso_bar,
+        estado_txt,
+        1.0,
+        f"Carga completada en {dt_total:.2f}s: {procesadas:,} registros en {destino_copy}.",
+    )
 
     log_consola(
         f"Carga completada en {dt_total:.2f}s: {procesadas:,} registros enviados a {destino_copy} "
@@ -1221,7 +1240,7 @@ def render_pestana_subir_padron():
                         key="hoja_excel_padron",
                     )
 
-                    progreso_lectura = st.progress(0.0)
+                    progreso_lectura = st.progress(0.0, text="0.0%")
                     estado_lectura = st.empty()
 
                     try:
@@ -1276,7 +1295,7 @@ def render_pestana_subir_padron():
             with st.expander("Ver vista previa de datos normalizados (primeras 20 filas)", expanded=True):
                 st.dataframe(df_prep.head(20), use_container_width=True, height=280)
 
-            progreso_subida = st.progress(0.0)
+            progreso_subida = st.progress(0.0, text="0.0%")
             estado_subida = st.empty()
 
             if st.button(
