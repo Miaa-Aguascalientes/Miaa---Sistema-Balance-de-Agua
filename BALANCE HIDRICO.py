@@ -910,6 +910,19 @@ def _serie_a_varchar(serie: pd.Series) -> pd.Series:
     return s.astype(object).where(~mask_nulo, None)
 
 
+def _limpiar_tarifa(serie: pd.Series) -> pd.Series:
+    s_base = _serie_a_varchar(serie)
+
+    def _limpiar_valor(val: object) -> object:
+        if val is None:
+            return None
+        txt = re.sub(r"\([^)]*\)", " ", str(val))
+        txt = " ".join(txt.split()).strip()
+        return txt if txt else None
+
+    return s_base.map(_limpiar_valor).astype(object)
+
+
 def _es_valor_nulo_copy(v: object) -> bool:
     if v is None:
         return True
@@ -1363,9 +1376,9 @@ def render_pestana_subir_padron():
 # ==============================================================================
 # SECCIÓN 6D: Pestaña "Subir Periodos de Facturación" ("Usuarios"."Periodos_facturacion")
 # Lee dos archivos CSV, extrae los campos coincidentes (incluyendo alias como
-# "Lec Actual" -> "LectActual" y "Lec Anterior" -> "LecAnterior"), los cruza
-# por ["Predio", "Periodo"] (o "Predio") y sube el resultado en bloque con COPY.
-# Incluye desglose por periodo, tabla y gráfico de líneas hasta abajo.
+# "Lec Actual" -> "LectActual" y "Lec Anterior" -> "LecAnterior"), limpia
+# paréntesis en "Tarifa" (nuevos y ya guardados en BD), los cruza por
+# ["Predio", "Periodo"] (o "Predio") y sube el resultado en bloque con COPY.
 # ==============================================================================
 def _clave_orden_periodo(periodo: str) -> tuple[int, int, str]:
     s = str(periodo or "").strip()
@@ -1386,7 +1399,6 @@ def obtener_resumen_periodos_bd(refresh_token: int = 0) -> pd.DataFrame:
         SELECT
             COALESCE(NULLIF(BTRIM("{CAMPO_PERIODO}"::text), ''), 'Sin periodo') AS "Periodo",
             COUNT(*)::bigint AS "Registros",
-            COALESCE(SUM(COALESCE("{CAMPO_PERIODO}" IS NOT NULL, FALSE)::int), 0)::bigint AS "Con_periodo",
             COALESCE(SUM(COALESCE("Volumen facturado", 0)), 0)::bigint AS "Volumen_m3",
             COALESCE(SUM(COALESCE("Importe Serv. Periodo", 0)), 0)::bigint AS "Importe_$"
         FROM "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"
@@ -1414,6 +1426,41 @@ def obtener_resumen_periodos_bd(refresh_token: int = 0) -> pd.DataFrame:
     return df[["Periodo", "Registros", "Volumen_m3", "Importe_$"]]
 
 
+def limpiar_tarifas_en_bd(consola_slot=None) -> int:
+    t0 = time.perf_counter()
+    destino = f'"{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"'
+    log_consola(f'Limpiando paréntesis de "Tarifa" en {destino}...', "BD")
+    _render_consola_en_slot(consola_slot)
+
+    engine = get_engine()
+    sql_update = text(
+        f"""
+        UPDATE {destino}
+        SET "Tarifa" = NULLIF(
+            BTRIM(REGEXP_REPLACE(REGEXP_REPLACE("Tarifa", '\\([^)]*\\)', ' ', 'g'), '\\s+', ' ', 'g')),
+            ''
+        )
+        WHERE "Tarifa" IS NOT NULL
+          AND "Tarifa" ~ '\\([^)]*\\)';
+        """
+    )
+
+    with engine.begin() as conn:
+        res = conn.execute(sql_update)
+        actualizadas = int(res.rowcount or 0)
+
+    dt = time.perf_counter() - t0
+    st.session_state["periodos_resumen_refresh"] = (
+        int(st.session_state.get("periodos_resumen_refresh", 0)) + 1
+    )
+    log_consola(
+        f'Limpieza de "Tarifa" en {destino} finalizada en {dt:.2f}s: {actualizadas:,} filas actualizadas.',
+        "OK",
+    )
+    _render_consola_en_slot(consola_slot)
+    return actualizadas
+
+
 def _extraer_campos_coincidentes_periodos(df_raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
     mapa_norm = {_normalizar_nombre_col(c): c for c in df_raw.columns}
     data: dict[str, pd.Series] = {}
@@ -1424,7 +1471,9 @@ def _extraer_campos_coincidentes_periodos(df_raw: pd.DataFrame) -> tuple[pd.Data
         if col_csv is None:
             continue
         serie = df_raw[col_csv]
-        if tipo_pg == "int8":
+        if campo_pg == "Tarifa":
+            data[campo_pg] = _limpiar_tarifa(serie)
+        elif tipo_pg == "int8":
             data[campo_pg] = _serie_a_int8(serie)
         elif tipo_pg == "float8":
             data[campo_pg] = _serie_a_float8(serie)
@@ -1534,6 +1583,9 @@ def _cruzar_dos_csv_periodos(
             columnas_faltantes.append(campo_pg)
 
     df_final = pd.DataFrame(data_final)
+    if "Tarifa" in df_final.columns:
+        df_final["Tarifa"] = _limpiar_tarifa(df_final["Tarifa"])
+
     periodos_detectados: list[str] = []
     if CAMPO_PERIODO in df_final.columns:
         periodos_detectados = sorted(
@@ -1584,6 +1636,9 @@ def subir_periodos_a_postgres(
         return 0
 
     df_prep = df_preparado.reset_index(drop=True).copy()
+    if "Tarifa" in df_prep.columns:
+        df_prep["Tarifa"] = _limpiar_tarifa(df_prep["Tarifa"])
+
     n_filas = len(df_prep)
     columnas = list(df_prep.columns)
     cols_sql = ", ".join(f'"{c}"' for c in columnas)
@@ -1677,26 +1732,6 @@ def render_pestana_periodos_facturacion():
         )
         st.warning(f"No se pudo consultar el desglose por periodo en BD: {exc}")
 
-    if df_resumen_periodos.empty:
-        st.info(
-            f'No hay registros en "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}" todavía.'
-        )
-    else:
-        n_cols_per = min(len(df_resumen_periodos), 6)
-        cols_per = st.columns(n_cols_per)
-        for idx, row in enumerate(df_resumen_periodos.iloc[:n_cols_per].itertuples(index=False)):
-            with cols_per[idx]:
-                st.metric(
-                    label=f"Periodo {row.Periodo}",
-                    value=f"{int(row.Registros):,}",
-                )
-        if len(df_resumen_periodos) > n_cols_per:
-            resumen_extra = " | ".join(
-                f"**{r.Periodo}:** {int(r.Registros):,}"
-                for r in df_resumen_periodos.iloc[n_cols_per:].itertuples(index=False)
-            )
-            st.caption(f"Otros periodos en BD: {resumen_extra}")
-
     col_izq, col_der = st.columns([2.2, 1], gap="medium")
     consola_periodos_slot = None
     tam_lote_per = 25_000
@@ -1743,6 +1778,22 @@ def render_pestana_periodos_facturacion():
                     modo_escritura = "truncar_todo"
                 else:
                     modo_escritura = "acumular"
+
+            if st.button(
+                "🧹 Quitar paréntesis de Tarifa en registros ya guardados en BD",
+                type="secondary",
+                use_container_width=True,
+                key="btn_limpiar_tarifa_bd",
+            ):
+                try:
+                    n_upd = limpiar_tarifas_en_bd(consola_slot=consola_periodos_slot)
+                    st.success(
+                        f'Se limpió el campo "Tarifa" en {n_upd:,} registro(s) de "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}".'
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    log_consola(f"Error al limpiar Tarifa en BD: {exc}", "WARN")
+                    st.error(f'Error al actualizar "Tarifa" en PostgreSQL: {exc}')
 
             if archivo1 is None or archivo2 is None:
                 st.session_state.pop("periodos_cache_key", None)
