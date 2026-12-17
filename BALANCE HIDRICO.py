@@ -31,14 +31,17 @@ TZ_CDMX = ZoneInfo("America/Mexico_City")
 
 PADRON_SCHEMA = "Usuarios"
 PADRON_TABLE = "Padron"
+PERIODOS_SCHEMA = "Usuarios"
+PERIODOS_TABLE = "Periodos_facturacion"
 CAMPO_FID = "fid"
 CAMPO_ULTIMA_ACTUALIZACION = "Ultima actualizacion"
+CAMPO_PREDIO = "Predio"
 
 PADRON_ESQUEMA_CAMPOS: dict[str, str] = {
     "fid": "int8",
     "Cliente": "int8",
     "Predio-Vivienda": "varchar",
-    "Referencia": "int8",
+    "Referencia": "varchar",
     "Propietario": "varchar",
     "Usuario": "varchar",
     "Colonia": "varchar",
@@ -114,6 +117,25 @@ PADRON_ESQUEMA_CAMPOS: dict[str, str] = {
     "Es macromedidor": "varchar",
     "Tipo asentamiento": "varchar",
     "Ultima actualizacion": "date",
+}
+
+PERIODOS_ESQUEMA_CAMPOS: dict[str, str] = {
+    "Predio": "varchar",
+    "Medidor": "varchar",
+    "Medidor marca": "varchar",
+    "Colonia": "varchar",
+    "Estatus": "varchar",
+    "Situacion": "varchar",
+    "Periodo": "varchar",
+    "Estatus1": "varchar",
+    "Técnica de consumo": "varchar",
+    "LectActual": "int8",
+    "LecAnterior": "int8",
+    "Volumen facturado": "int8",
+    "Caso29UniFactsMasUno": "int8",
+    "Tarifa": "varchar",
+    "Categoría": "varchar",
+    "Importe Serv. Periodo": "int8",
 }
 
 st.set_page_config(
@@ -710,12 +732,9 @@ def sincronizar_sector_hidr_en_tabla(
 
 
 # ==============================================================================
-# SECCIÓN 6B: Lectura ultra-rápida y reemplazo total COPY hacia "Usuarios"."Padron"
-# Sirve para leer archivos Excel grandes usando calamine o streaming openpyxl
-# read_only, reportar barra de carga con porcentaje tanto en lectura como en
-# subida, borrar toda la información previa de "Usuarios"."Padron" (TRUNCATE)
-# en cada carga, generar "fid" (1..N), fijar "Ultima actualizacion" con la
-# fecha de carga e insertar todo el padrón actualizado en bloque con COPY.
+# SECCIÓN 6B: Lectura ultra-rápida y utilidades comunes para Excel y COPY
+# Sirve para leer archivos Excel grandes con calamine o streaming openpyxl
+# read_only, normalizar tipos y convertir DataFrames a TSV para PostgreSQL COPY.
 # ==============================================================================
 def _normalizar_nombre_col(nombre: object) -> str:
     return " ".join(str(nombre or "").strip().split()).lower()
@@ -761,25 +780,41 @@ def _leer_hoja_excel_rapido(
     hoja: str,
     progreso_bar=None,
     estado_txt=None,
+    pct_inicio: float = 0.05,
+    pct_fin: float = 0.75,
 ) -> tuple[pd.DataFrame, str]:
     ext = Path(filename).suffix.lower()
+    rango = max(pct_fin - pct_inicio, 0.01)
+
     if ext == ".xls":
         _actualizar_progreso(
-            progreso_bar, estado_txt, 0.25, f"Leyendo hoja '{hoja}' con motor xlrd..."
+            progreso_bar,
+            estado_txt,
+            pct_inicio + rango * 0.35,
+            f"Leyendo hoja '{hoja}' con motor xlrd...",
         )
         df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=hoja, engine="xlrd")
         _actualizar_progreso(
-            progreso_bar, estado_txt, 0.75, f"Hoja '{hoja}' leída. Normalizando columnas..."
+            progreso_bar,
+            estado_txt,
+            pct_fin,
+            f"Hoja '{hoja}' leída ({len(df):,} filas).",
         )
         return df, "xlrd"
 
     if _tiene_calamine():
         _actualizar_progreso(
-            progreso_bar, estado_txt, 0.25, f"Leyendo hoja '{hoja}' con motor calamine..."
+            progreso_bar,
+            estado_txt,
+            pct_inicio + rango * 0.35,
+            f"Leyendo hoja '{hoja}' con motor calamine...",
         )
         df = pd.read_excel(io.BytesIO(raw_bytes), sheet_name=hoja, engine="calamine")
         _actualizar_progreso(
-            progreso_bar, estado_txt, 0.75, f"Hoja '{hoja}' leída. Normalizando columnas..."
+            progreso_bar,
+            estado_txt,
+            pct_fin,
+            f"Hoja '{hoja}' leída ({len(df):,} filas).",
         )
         return df, "calamine"
 
@@ -808,7 +843,7 @@ def _leer_hoja_excel_rapido(
                 data_rows.append(r)
 
             if idx_fila % 25_000 == 0:
-                frac = min(0.70, 0.05 + 0.65 * (idx_fila / max_r))
+                frac = min(pct_fin - 0.02, pct_inicio + rango * (idx_fila / max_r))
                 _actualizar_progreso(
                     progreso_bar,
                     estado_txt,
@@ -819,8 +854,8 @@ def _leer_hoja_excel_rapido(
         _actualizar_progreso(
             progreso_bar,
             estado_txt,
-            0.75,
-            f"Lectura de '{hoja}' completada ({len(data_rows):,} filas). Normalizando esquema...",
+            pct_fin,
+            f"Lectura de '{hoja}' completada ({len(data_rows):,} filas).",
         )
         return pd.DataFrame.from_records(data_rows, columns=headers), "openpyxl-streaming"
     finally:
@@ -859,7 +894,7 @@ def _serie_a_varchar(serie: pd.Series) -> pd.Series:
             if np.isnan(v):
                 res.append(None)
             elif float(v).is_integer():
-                res.append(str(int(v)))
+                res.append(f"{int(round(float(v)))}")
             else:
                 res.append(str(v))
         return pd.Series(res, index=serie.index, dtype=object)
@@ -869,16 +904,45 @@ def _serie_a_varchar(serie: pd.Series) -> pd.Series:
     return s.astype(object).where(~mask_nulo, None)
 
 
+def _df_a_buffer_tsv_copy(
+    bloque: pd.DataFrame,
+    esquema_campos: dict[str, str],
+) -> io.StringIO:
+    """Convierte un bloque de DataFrame a TSV compatible con PostgreSQL COPY."""
+    df_txt = pd.DataFrame(index=bloque.index)
+    for col in bloque.columns:
+        tipo_pg = esquema_campos.get(col, "varchar")
+        serie = bloque[col]
+        if tipo_pg == "date":
+            s_fmt = serie.apply(lambda d: "\\N" if d is None else d.isoformat())
+        elif tipo_pg in {"int8", "float8"}:
+            s_fmt = serie.apply(lambda v: "\\N" if v is None else str(v))
+        else:
+            s_fmt = serie.apply(
+                lambda v: "\\N"
+                if v is None
+                else str(v)
+                .replace("\\", "\\\\")
+                .replace("\t", " ")
+                .replace("\r", " ")
+                .replace("\n", " ")
+            )
+        df_txt[col] = s_fmt
+
+    buf = io.StringIO()
+    df_txt.to_csv(buf, sep="\t", header=False, index=False, na_rep="\\N", lineterminator="\n")
+    buf.seek(0)
+    return buf
+
+
+# ==============================================================================
+# SECCIÓN 6C: Pestaña "Subir Padrón a PostgreSQL" ("Usuarios"."Padron")
+# ==============================================================================
 def preparar_df_padron_desde_excel(
     df_raw: pd.DataFrame,
     progreso_bar=None,
     estado_txt=None,
 ) -> tuple[pd.DataFrame, list[str], list[str]]:
-    """
-    Alinea las columnas del Excel con PADRON_ESQUEMA_CAMPOS de forma vectorizada,
-    genera "fid" (1..N) según las filas presentes en el Excel y fija
-    "Ultima actualizacion" con la fecha actual de carga (America/Mexico_City).
-    """
     df_limpio = df_raw.reset_index(drop=True)
     n_filas = len(df_limpio)
     mapa_normalizado = {
@@ -965,6 +1029,8 @@ def _obtener_padron_con_progreso(
         hoja,
         progreso_bar=progreso_bar,
         estado_txt=estado_txt,
+        pct_inicio=0.05,
+        pct_fin=0.75,
     )
     filas_raw = len(df_raw)
 
@@ -996,38 +1062,6 @@ def _obtener_padron_con_progreso(
     return df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw
 
 
-def _df_a_buffer_tsv_copy(bloque: pd.DataFrame) -> io.StringIO:
-    """Convierte un bloque de DataFrame a TSV compatible con PostgreSQL COPY."""
-    df_txt = pd.DataFrame(index=bloque.index)
-    for col in bloque.columns:
-        tipo_pg = PADRON_ESQUEMA_CAMPOS.get(col, "varchar")
-        serie = bloque[col]
-        if tipo_pg == "date":
-            s_fmt = serie.apply(
-                lambda d: "\\N" if d is None else d.isoformat()
-            )
-        elif tipo_pg in {"int8", "float8"}:
-            s_fmt = serie.apply(
-                lambda v: "\\N" if v is None else str(v)
-            )
-        else:
-            s_fmt = serie.apply(
-                lambda v: "\\N"
-                if v is None
-                else str(v)
-                .replace("\\", "\\\\")
-                .replace("\t", " ")
-                .replace("\r", " ")
-                .replace("\n", " ")
-            )
-        df_txt[col] = s_fmt
-
-    buf = io.StringIO()
-    df_txt.to_csv(buf, sep="\t", header=False, index=False, na_rep="\\N", lineterminator="\n")
-    buf.seek(0)
-    return buf
-
-
 def obtener_conteo_padron_bd() -> int:
     engine = get_engine()
     with engine.connect() as conn:
@@ -1044,11 +1078,6 @@ def subir_padron_a_postgres(
     estado_txt=None,
     consola_slot=None,
 ) -> int:
-    """
-    Borra toda la información previa de "Usuarios"."Padron" (TRUNCATE) e inserta
-    toda la información del Excel en bloque con PostgreSQL COPY, asignando "fid"
-    correlativo (1..N) y fijando "Ultima actualizacion" con la fecha de carga.
-    """
     if df_preparado.empty:
         log_consola("El DataFrame preparado está vacío; no se subió nada.", "WARN")
         return 0
@@ -1101,7 +1130,7 @@ def subir_padron_a_postgres(
             for idx_lote, inicio in enumerate(range(0, n_filas, tam_lote), start=1):
                 fin = min(inicio + tam_lote, n_filas)
                 bloque = df_prep.iloc[inicio:fin]
-                buf_tsv = _df_a_buffer_tsv_copy(bloque)
+                buf_tsv = _df_a_buffer_tsv_copy(bloque, PADRON_ESQUEMA_CAMPOS)
 
                 t_lote = time.perf_counter()
                 cur.copy_expert(sql_copy, buf_tsv)
@@ -1307,6 +1336,446 @@ def render_pestana_subir_padron():
                     )
                 except Exception as exc:
                     log_consola(f"Error al subir Padrón: {exc}", "WARN")
+                    st.error(f"Error durante la carga a PostgreSQL: {exc}")
+
+
+# ==============================================================================
+# SECCIÓN 6D: Pestaña "Subir Periodos de Facturación" ("Usuarios"."Periodos_facturacion")
+# Cruza dos archivos Excel por el campo "Predio", selecciona y normaliza las
+# columnas que coinciden con PERIODOS_ESQUEMA_CAMPOS y sube el resultado con COPY.
+# ==============================================================================
+def obtener_conteo_periodos_bd() -> int:
+    engine = get_engine()
+    with engine.connect() as conn:
+        total = conn.execute(
+            text(f'SELECT COUNT(*) FROM "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}";')
+        ).scalar()
+    return int(total or 0)
+
+
+def _extraer_campos_coincidentes_periodos(df_raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
+    """Extrae únicamente las columnas que coinciden con PERIODOS_ESQUEMA_CAMPOS."""
+    mapa_norm = {_normalizar_nombre_col(c): c for c in df_raw.columns}
+    data: dict[str, pd.Series] = {}
+    encontradas: list[str] = []
+
+    for campo_pg, tipo_pg in PERIODOS_ESQUEMA_CAMPOS.items():
+        clave = _normalizar_nombre_col(campo_pg)
+        if clave not in mapa_norm:
+            continue
+        col_excel = mapa_norm[clave]
+        serie = df_raw[col_excel]
+        if tipo_pg == "int8":
+            data[campo_pg] = _serie_a_int8(serie)
+        elif tipo_pg == "float8":
+            data[campo_pg] = _serie_a_float8(serie)
+        elif tipo_pg == "date":
+            data[campo_pg] = _serie_a_date(serie)
+        else:
+            data[campo_pg] = _serie_a_varchar(serie)
+        encontradas.append(campo_pg)
+
+    if not data:
+        return pd.DataFrame(), []
+    df_out = pd.DataFrame(data)
+    if CAMPO_PREDIO in df_out.columns:
+        df_out[CAMPO_PREDIO] = _serie_a_varchar(df_out[CAMPO_PREDIO])
+        df_out = df_out.dropna(subset=[CAMPO_PREDIO]).reset_index(drop=True)
+    return df_out, encontradas
+
+
+def _cruzar_dos_archivos_periodos(
+    raw1: bytes,
+    name1: str,
+    hoja1: str,
+    raw2: bytes,
+    name2: str,
+    hoja2: str,
+    progreso_bar=None,
+    estado_txt=None,
+    consola_slot=None,
+) -> tuple[pd.DataFrame, list[str], list[str], list[str], str, str, int, int]:
+    t0 = time.perf_counter()
+    _actualizar_progreso(
+        progreso_bar, estado_txt, 0.05, f"Leyendo Archivo 1: '{name1}' ({hoja1})..."
+    )
+    df1_raw, motor1 = _leer_hoja_excel_rapido(
+        raw1,
+        name1,
+        hoja1,
+        progreso_bar=progreso_bar,
+        estado_txt=estado_txt,
+        pct_inicio=0.05,
+        pct_fin=0.40,
+    )
+
+    _actualizar_progreso(
+        progreso_bar, estado_txt, 0.42, f"Leyendo Archivo 2: '{name2}' ({hoja2})..."
+    )
+    df2_raw, motor2 = _leer_hoja_excel_rapido(
+        raw2,
+        name2,
+        hoja2,
+        progreso_bar=progreso_bar,
+        estado_txt=estado_txt,
+        pct_inicio=0.42,
+        pct_fin=0.78,
+    )
+
+    _actualizar_progreso(
+        progreso_bar, estado_txt, 0.82, "Extrayendo campos coincidentes y cruzando por 'Predio'..."
+    )
+    df1, cols1 = _extraer_campos_coincidentes_periodos(df1_raw)
+    df2, cols2 = _extraer_campos_coincidentes_periodos(df2_raw)
+
+    if CAMPO_PREDIO not in df1.columns:
+        raise ValueError(f"El Archivo 1 ('{name1}') no contiene la columna '{CAMPO_PREDIO}'.")
+    if CAMPO_PREDIO not in df2.columns:
+        raise ValueError(f"El Archivo 2 ('{name2}') no contiene la columna '{CAMPO_PREDIO}'.")
+
+    df1 = df1.drop_duplicates(subset=[CAMPO_PREDIO], keep="first")
+    df2 = df2.drop_duplicates(subset=[CAMPO_PREDIO], keep="first")
+
+    df_merge = pd.merge(
+        df1,
+        df2,
+        on=CAMPO_PREDIO,
+        how="outer",
+        suffixes=("__a1", "__a2"),
+    )
+
+    columnas_finales: list[str] = []
+    columnas_faltantes: list[str] = []
+    data_final: dict[str, pd.Series] = {}
+
+    for campo_pg in PERIODOS_ESQUEMA_CAMPOS.keys():
+        if campo_pg == CAMPO_PREDIO:
+            data_final[campo_pg] = df_merge[CAMPO_PREDIO]
+            columnas_finales.append(campo_pg)
+        elif campo_pg in df_merge.columns:
+            data_final[campo_pg] = df_merge[campo_pg]
+            columnas_finales.append(campo_pg)
+        elif f"{campo_pg}__a1" in df_merge.columns or f"{campo_pg}__a2" in df_merge.columns:
+            s1 = df_merge[f"{campo_pg}__a1"] if f"{campo_pg}__a1" in df_merge.columns else pd.Series([None] * len(df_merge))
+            s2 = df_merge[f"{campo_pg}__a2"] if f"{campo_pg}__a2" in df_merge.columns else pd.Series([None] * len(df_merge))
+            data_final[campo_pg] = s1.combine_first(s2)
+            columnas_finales.append(campo_pg)
+        else:
+            columnas_faltantes.append(campo_pg)
+
+    df_final = pd.DataFrame(data_final)
+    dt = time.perf_counter() - t0
+    _actualizar_progreso(
+        progreso_bar,
+        estado_txt,
+        1.0,
+        f"Cruce completado en {dt:.2f}s: {len(df_final):,} predios únicos x {len(columnas_finales)} columnas.",
+    )
+
+    log_consola(
+        f"Cruce Periodos_facturacion listo en {dt:.2f}s: "
+        f"Archivo 1 ({len(df1):,} predios, {len(cols1)} cols) + "
+        f"Archivo 2 ({len(df2):,} predios, {len(cols2)} cols) -> "
+        f"{len(df_final):,} registros finales x {len(columnas_finales)} cols.",
+        "OK",
+    )
+    if consola_slot is not None:
+        consola_slot.markdown(
+            _construir_html_consola(st.session_state.consola_logs),
+            unsafe_allow_html=True,
+        )
+
+    return df_final, cols1, cols2, columnas_faltantes, motor1, motor2, len(df1), len(df2)
+
+
+def subir_periodos_a_postgres(
+    df_preparado: pd.DataFrame,
+    reemplazar_tabla: bool = False,
+    tam_lote: int = 25_000,
+    progreso_bar=None,
+    estado_txt=None,
+    consola_slot=None,
+) -> int:
+    if df_preparado.empty:
+        log_consola("El DataFrame de Periodos_facturacion está vacío; no se subió nada.", "WARN")
+        return 0
+
+    df_prep = df_preparado.reset_index(drop=True).copy()
+    n_filas = len(df_prep)
+    columnas = list(df_prep.columns)
+    cols_sql = ", ".join(f'"{c}"' for c in columnas)
+    destino_copy = f'"{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"'
+    sql_copy = f"COPY {destino_copy} ({cols_sql}) FROM STDIN WITH (FORMAT text, NULL '\\N')"
+
+    num_lotes = (n_filas + tam_lote - 1) // tam_lote
+    t0 = time.perf_counter()
+
+    accion_txt = "TRUNCATE + COPY" if reemplazar_tabla else "COPY (agregar registros)"
+    _actualizar_progreso(
+        progreso_bar,
+        estado_txt,
+        0.0,
+        f"Iniciando {accion_txt} hacia {destino_copy} ({num_lotes} lote(s))...",
+    )
+    log_consola(
+        f"Carga en {destino_copy}: {accion_txt} | {n_filas:,} filas x {len(columnas)} cols | "
+        f"{num_lotes} lote(s) de {tam_lote:,}.",
+        "BD",
+    )
+    if consola_slot is not None:
+        consola_slot.markdown(
+            _construir_html_consola(st.session_state.consola_logs),
+            unsafe_allow_html=True,
+        )
+
+    engine = get_engine()
+    procesadas = 0
+
+    with engine.begin() as conn:
+        raw_conn = conn.connection
+        with raw_conn.cursor() as cur:
+            if reemplazar_tabla:
+                cur.execute(f"TRUNCATE TABLE {destino_copy};")
+
+            for idx_lote, inicio in enumerate(range(0, n_filas, tam_lote), start=1):
+                fin = min(inicio + tam_lote, n_filas)
+                bloque = df_prep.iloc[inicio:fin]
+                buf_tsv = _df_a_buffer_tsv_copy(bloque, PERIODOS_ESQUEMA_CAMPOS)
+
+                t_lote = time.perf_counter()
+                cur.copy_expert(sql_copy, buf_tsv)
+                procesadas += len(bloque)
+                dt_lote = time.perf_counter() - t_lote
+
+                pct = min(1.0, procesadas / n_filas)
+                _actualizar_progreso(
+                    progreso_bar,
+                    estado_txt,
+                    pct,
+                    f"Subiendo Periodos — Lote {idx_lote}/{num_lotes}: {procesadas:,}/{n_filas:,} filas",
+                )
+                log_consola(
+                    f"Periodos Lote {idx_lote}/{num_lotes}: +{len(bloque):,} filas copiadas en {dt_lote:.2f}s "
+                    f"(acumulado: {procesadas:,}).",
+                    "BD",
+                )
+                if consola_slot is not None:
+                    consola_slot.markdown(
+                        _construir_html_consola(st.session_state.consola_logs),
+                        unsafe_allow_html=True,
+                    )
+
+    dt_total = time.perf_counter() - t0
+    _actualizar_progreso(
+        progreso_bar,
+        estado_txt,
+        1.0,
+        f"Carga completada en {dt_total:.2f}s: {procesadas:,} registros en {destino_copy}.",
+    )
+    log_consola(
+        f"Carga completada en {dt_total:.2f}s: {procesadas:,} registros enviados a {destino_copy}.",
+        "OK",
+    )
+    if consola_slot is not None:
+        consola_slot.markdown(
+            _construir_html_consola(st.session_state.consola_logs),
+            unsafe_allow_html=True,
+        )
+
+    return procesadas
+
+
+def render_pestana_periodos_facturacion():
+    _init_consola()
+    st.subheader(f'Subir y cruzar archivos hacia "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"')
+
+    col_info1, col_info2, col_info3 = st.columns(3)
+    try:
+        total_periodos_actual = obtener_conteo_periodos_bd()
+    except Exception as exc:
+        total_periodos_actual = 0
+        st.warning(f"No se pudo consultar el conteo actual de Periodos_facturacion: {exc}")
+
+    with col_info1:
+        st.metric("Registros actuales en BD", f"{total_periodos_actual:,}")
+    with col_info2:
+        st.metric("Campos del esquema", f"{len(PERIODOS_ESQUEMA_CAMPOS)}")
+    with col_info3:
+        st.metric("Llave de cruce", CAMPO_PREDIO)
+
+    col_izq, col_der = st.columns([2.2, 1], gap="medium")
+    consola_periodos_slot = None
+    tam_lote_per = 25_000
+    reemplazar_tabla = False
+
+    with col_izq:
+        with st.container(border=True):
+            c_up1, c_up2 = st.columns(2, gap="medium")
+            with c_up1:
+                archivo1 = st.file_uploader(
+                    "Archivo Excel 1 (.xlsx o .xls)",
+                    type=["xlsx", "xls"],
+                    key="uploader_periodos_excel_1",
+                )
+            with c_up2:
+                archivo2 = st.file_uploader(
+                    "Archivo Excel 2 (.xlsx o .xls)",
+                    type=["xlsx", "xls"],
+                    key="uploader_periodos_excel_2",
+                )
+
+            c_opt1, c_opt2 = st.columns(2, gap="medium")
+            with c_opt1:
+                tam_lote_per = st.select_slider(
+                    "Tamaño de lote (filas por bloque COPY)",
+                    options=[10_000, 25_000, 50_000, 100_000],
+                    value=25_000,
+                    key="tam_lote_periodos",
+                )
+            with c_opt2:
+                modo_carga = st.radio(
+                    "Modo de escritura en BD",
+                    options=["Agregar registros (INSERT/COPY)", "Reemplazar tabla (TRUNCATE + COPY)"],
+                    index=0,
+                    key="modo_carga_periodos",
+                )
+                reemplazar_tabla = modo_carga.startswith("Reemplazar")
+
+            if archivo1 is None or archivo2 is None:
+                st.session_state.pop("periodos_cache_key", None)
+                st.session_state.pop("periodos_cache_payload", None)
+            else:
+                raw1 = archivo1.getvalue()
+                raw2 = archivo2.getvalue()
+                h1 = _hash_bytes_archivo(raw1)
+                h2 = _hash_bytes_archivo(raw2)
+
+                try:
+                    hojas1 = _listar_hojas_excel(raw1, archivo1.name)
+                except Exception as exc:
+                    st.error(f"Error al inspeccionar hojas del Archivo 1: {exc}")
+                    hojas1 = []
+
+                try:
+                    hojas2 = _listar_hojas_excel(raw2, archivo2.name)
+                except Exception as exc:
+                    st.error(f"Error al inspeccionar hojas del Archivo 2: {exc}")
+                    hojas2 = []
+
+                if hojas1 and hojas2:
+                    c_h1, c_h2 = st.columns(2, gap="medium")
+                    with c_h1:
+                        hoja1_sel = st.selectbox(
+                            "Hoja del Archivo 1",
+                            options=hojas1,
+                            index=0,
+                            key="hoja_periodos_1",
+                        )
+                    with c_h2:
+                        hoja2_sel = st.selectbox(
+                            "Hoja del Archivo 2",
+                            options=hojas2,
+                            index=0,
+                            key="hoja_periodos_2",
+                        )
+
+                    cache_key = f"{h1}::{hoja1_sel}||{h2}::{hoja2_sel}"
+                    if st.session_state.get("periodos_cache_key") != cache_key:
+                        st.session_state.pop("periodos_cache_payload", None)
+
+                    cruzar_click = st.button(
+                        "🔀 Leer y cruzar ambos archivos por Predio",
+                        type="secondary",
+                        use_container_width=True,
+                        key="btn_cruzar_periodos",
+                    )
+
+                    if cruzar_click:
+                        prog_cruce = st.progress(0.0, text="0.0%")
+                        estado_cruce = st.empty()
+                        try:
+                            payload = _cruzar_dos_archivos_periodos(
+                                raw1=raw1,
+                                name1=archivo1.name,
+                                hoja1=hoja1_sel,
+                                raw2=raw2,
+                                name2=archivo2.name,
+                                hoja2=hoja2_sel,
+                                progreso_bar=prog_cruce,
+                                estado_txt=estado_cruce,
+                                consola_slot=None,
+                            )
+                            st.session_state.periodos_cache_key = cache_key
+                            st.session_state.periodos_cache_payload = payload
+                        except Exception as exc:
+                            st.error(f"Error al leer o cruzar los archivos: {exc}")
+
+    with col_der:
+        consola_periodos_slot = st.empty()
+        consola_periodos_slot.markdown(
+            _construir_html_consola(st.session_state.consola_logs),
+            unsafe_allow_html=True,
+        )
+        if st.button("🧹 Limpiar consola", use_container_width=True, key="btn_limpiar_consola_periodos"):
+            ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
+            st.session_state.consola_logs = [
+                {"hora": ahora, "nivel": "INFO", "mensaje": "Consola limpiada."}
+            ]
+            consola_periodos_slot.markdown(
+                _construir_html_consola(st.session_state.consola_logs),
+                unsafe_allow_html=True,
+            )
+
+    payload_per = st.session_state.get("periodos_cache_payload")
+    if archivo1 is not None and archivo2 is not None and payload_per is not None:
+        df_cruce, cols1, cols2, cols_faltantes, motor1, motor2, n1, n2 = payload_per
+        with col_izq:
+            st.write(
+                f"**Archivo 1:** `{len(cols1)}` campos (`{n1:,}` predios, `{motor1}`) | "
+                f"**Archivo 2:** `{len(cols2)}` campos (`{n2:,}` predios, `{motor2}`) | "
+                f"**Resultado cruzado:** `{len(df_cruce):,}` registros x `{len(df_cruce.columns)}` columnas"
+            )
+            st.caption(
+                f"Campos tomados Archivo 1: {', '.join(cols1)}  |  "
+                f"Campos tomados Archivo 2: {', '.join(cols2)}"
+            )
+
+            if cols_faltantes:
+                st.warning(
+                    f"Campos del esquema no encontrados en ninguno de los dos archivos ({len(cols_faltantes)}): "
+                    + ", ".join(f"`{c}`" for c in cols_faltantes)
+                )
+            else:
+                st.success(
+                    f"Todos los {len(PERIODOS_ESQUEMA_CAMPOS)} campos de `Periodos_facturacion` fueron cubiertos entre ambos archivos."
+                )
+
+            with st.expander("Ver vista previa de datos cruzados (primeras 20 filas)", expanded=True):
+                st.dataframe(df_cruce.head(20), use_container_width=True, height=280)
+
+            prog_subida_per = st.progress(0.0, text="0.0%")
+            estado_subida_per = st.empty()
+
+            if st.button(
+                "🚀 Subir Periodos de Facturación a PostgreSQL",
+                type="primary",
+                use_container_width=True,
+                key="btn_subir_periodos_pg",
+            ):
+                try:
+                    subir_periodos_a_postgres(
+                        df_preparado=df_cruce,
+                        reemplazar_tabla=reemplazar_tabla,
+                        tam_lote=int(tam_lote_per),
+                        progreso_bar=prog_subida_per,
+                        estado_txt=estado_subida_per,
+                        consola_slot=consola_periodos_slot,
+                    )
+                    st.success(
+                        f'Proceso finalizado correctamente en "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}".'
+                    )
+                except Exception as exc:
+                    log_consola(f"Error al subir Periodos_facturacion: {exc}", "WARN")
                     st.error(f"Error durante la carga a PostgreSQL: {exc}")
 
 
@@ -1713,9 +2182,6 @@ def _asegurar_datos_mapa_cargados(limite: int | None, opcion_carga: str, forzar_
 
 # ==============================================================================
 # SECCIÓN 8: Título, Sidebar, pestañas y carga bajo demanda del mapa
-# Sirve para mostrar el título de la aplicación, gestionar los controles
-# laterales y cargar la información del mapa solo cuando el usuario entra a
-# consultar o activar esa pestaña.
 # ==============================================================================
 _init_consola()
 st.title("Mapa de Usuarios y Sectores — MIAA")
@@ -1754,15 +2220,19 @@ if btn_recargar:
     st.cache_data.clear()
     st.rerun()
 
-tab_padron, tab_mapa = st.tabs(
+tab_padron, tab_periodos, tab_mapa = st.tabs(
     [
         "📤 Subir Padrón a PostgreSQL",
+        "📊 Subir Periodos de Facturación",
         "🗺️ Mapa y Sectores",
     ]
 )
 
 with tab_padron:
     render_pestana_subir_padron()
+
+with tab_periodos:
+    render_pestana_periodos_facturacion()
 
 with tab_mapa:
     if not st.session_state.mapa_datos_cargados:
