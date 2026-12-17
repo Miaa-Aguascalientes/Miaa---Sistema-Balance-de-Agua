@@ -14,16 +14,15 @@ from pathlib import Path
 import re
 import time
 from zoneinfo import ZoneInfo
+import altair as alt
 import numpy as np
 import openpyxl
 import pandas as pd
-import plotly.graph_objects as go
 import pydeck as pdk
 import streamlit as st
 from shapely.geometry import Point, shape
 from shapely.strtree import STRtree
 from sqlalchemy import create_engine, text
-import altair as alt
 
 LOGO_MIAA_URL = (
     "https://raw.githubusercontent.com/Miaa-Aguascalientes/Logos/"
@@ -135,7 +134,7 @@ PERIODOS_ESQUEMA_CAMPOS: dict[str, str] = {
     "Técnica de consumo": "varchar",
     "LectActual": "int8",
     "LecAnterior": "int8",
-    "Volumen facturado": "int8",
+    "Volumen facturado": "float8",
     "Caso29UniFactsMasUno": "int8",
     "Tarifa": "varchar",
     "Categoría": "varchar",
@@ -1401,7 +1400,7 @@ def obtener_resumen_periodos_bd(refresh_token: int = 0) -> pd.DataFrame:
         SELECT
             COALESCE(NULLIF(BTRIM("{CAMPO_PERIODO}"::text), ''), 'Sin periodo') AS "Periodo",
             COUNT(*)::bigint AS "Registros",
-            COALESCE(SUM(COALESCE("Volumen facturado", 0)), 0)::bigint AS "Volumen_m3",
+            COALESCE(SUM(COALESCE("Volumen facturado", 0)::numeric), 0)::numeric(18,2) AS "Volumen_m3",
             COALESCE(SUM(COALESCE("Importe Serv. Periodo", 0)), 0)::bigint AS "Importe_$"
         FROM "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"
         GROUP BY 1;
@@ -1417,7 +1416,7 @@ def obtener_resumen_periodos_bd(refresh_token: int = 0) -> pd.DataFrame:
 
     df["Periodo"] = df["Periodo"].astype(str).str.strip()
     df["Registros"] = pd.to_numeric(df["Registros"], errors="coerce").fillna(0).astype(np.int64)
-    df["Volumen_m3"] = pd.to_numeric(df["Volumen_m3"], errors="coerce").fillna(0).astype(np.int64)
+    df["Volumen_m3"] = pd.to_numeric(df["Volumen_m3"], errors="coerce").fillna(0.0).astype(np.float64)
     df["Importe_$"] = pd.to_numeric(df["Importe_$"], errors="coerce").fillna(0).astype(np.int64)
 
     orden_idx = sorted(
@@ -1943,55 +1942,50 @@ def render_pestana_periodos_facturacion():
                 rango_y = y_max - y_min
                 if rango_y > 0:
                     margen = rango_y * 0.20
-                    y_range = [max(0.0, y_min - margen), y_max + margen]
+                    y_domain = [max(0.0, y_min - margen), y_max + margen]
                 else:
                     margen = max(abs(y_min) * 0.02, 1.0)
-                    y_range = [max(0.0, y_min - margen), y_max + margen]
+                    y_domain = [max(0.0, y_min - margen), y_max + margen]
 
-                es_moneda = metrica_linea == "Importe_$"
-                hover_tpl = (
-                    "<b>Periodo:</b> %{x}<br>"
-                    f"<b>{metrica_linea}:</b> "
-                    + ("$%{y:,.0f}<extra></extra>" if es_moneda else "%{y:,.0f}<extra></extra>")
+                if metrica_linea == "Importe_$":
+                    formato_eje = "$,.0f"
+                elif metrica_linea == "Volumen_m3":
+                    formato_eje = ",.2f"
+                else:
+                    formato_eje = ",.0f"
+
+                df_plot = pd.DataFrame(
+                    {
+                        "Periodo": periodos_x,
+                        "Valor": valores_y.to_numpy(),
+                    }
                 )
 
-                fig_periodos = go.Figure()
-                fig_periodos.add_trace(
-                    go.Scatter(
-                        x=periodos_x,
-                        y=valores_y,
-                        mode="lines+markers",
-                        line=dict(color="#0077b6", width=3),
-                        marker=dict(
-                            size=8,
-                            color="#005b96",
-                            line=dict(color="#ffffff", width=1.5),
-                        ),
-                        hovertemplate=hover_tpl,
+                base = alt.Chart(df_plot).encode(
+                    x=alt.X("Periodo:N", sort=periodos_x, title=None),
+                    y=alt.Y(
+                        "Valor:Q",
+                        title=None,
+                        scale=alt.Scale(domain=y_domain, zero=False),
+                        axis=alt.Axis(format=formato_eje),
+                    ),
+                    tooltip=[
+                        alt.Tooltip("Periodo:N", title="Periodo"),
+                        alt.Tooltip("Valor:Q", title=metrica_linea, format=formato_eje),
+                    ],
+                )
+                chart_lp = (
+                    base.mark_line(color="#0077b6", strokeWidth=3)
+                    + base.mark_point(
+                        color="#005b96",
+                        fill="#005b96",
+                        stroke="#ffffff",
+                        strokeWidth=1.5,
+                        size=65,
                     )
-                )
-                fig_periodos.update_layout(
-                    height=300,
-                    margin=dict(l=10, r=15, t=15, b=45),
-                    plot_bgcolor="#ffffff",
-                    paper_bgcolor="#ffffff",
-                    hovermode="x unified",
-                    xaxis=dict(
-                        title="",
-                        showgrid=True,
-                        gridcolor="#e2e8f0",
-                        tickangle=-25 if len(periodos_x) > 6 else 0,
-                    ),
-                    yaxis=dict(
-                        title="",
-                        range=y_range,
-                        tickformat="$,.0f" if es_moneda else ",.0f",
-                        showgrid=True,
-                        gridcolor="#e2e8f0",
-                        zeroline=False,
-                    ),
-                )
-                st.plotly_chart(fig_periodos, use_container_width=True)
+                ).properties(height=300)
+
+                st.altair_chart(chart_lp, use_container_width=True)
 
         with col_tab:
             with st.container(border=True):
@@ -2003,7 +1997,7 @@ def render_pestana_periodos_facturacion():
                             lambda v: f"{int(v):,}"
                         ),
                         "Volumen_m3": df_resumen_periodos["Volumen_m3"].map(
-                            lambda v: f"{int(v):,}"
+                            lambda v: f"{float(v):,.2f}"
                         ),
                         "Importe_$": df_resumen_periodos["Importe_$"].map(
                             lambda v: f"${int(v):,}"
