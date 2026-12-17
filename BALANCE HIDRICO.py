@@ -1419,16 +1419,17 @@ def _resumir_volumen_e_importe_df(df: pd.DataFrame) -> tuple[float, float, pd.Da
             {
                 "Periodo": df[CAMPO_PERIODO].fillna("Sin periodo").astype(str).str.strip(),
                 "Volumen_m3": vol_serie.to_numpy(dtype=np.float64),
-                "Importe_$": imp_serie.to_numpy(dtype=np.float64),
+                "Importe_val": imp_serie.to_numpy(dtype=np.float64),
             }
         )
         df_grp = (
             df_tmp.groupby("Periodo", as_index=False)
             .agg(
-                Registros=pd.NamedAgg(column="Periodo", aggfunc="count"),
-                Volumen_m3=pd.NamedAgg(column="Volumen_m3", aggfunc="sum"),
-                Importe_$=pd.NamedAgg(column="Importe_$", aggfunc="sum"),
+                Registros=("Periodo", "count"),
+                Volumen_m3=("Volumen_m3", "sum"),
+                Importe_val=("Importe_val", "sum"),
             )
+            .rename(columns={"Importe_val": "Importe_$"})
         )
         orden_idx = sorted(
             range(len(df_grp)),
