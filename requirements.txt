@@ -8,3 +8,4 @@ shapely
 openpyxl
 python-calamine
 xlrd
+plotly
