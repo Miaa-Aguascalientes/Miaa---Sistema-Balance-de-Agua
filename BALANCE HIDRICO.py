@@ -23,6 +23,7 @@ import streamlit as st
 from shapely.geometry import Point, shape
 from shapely.strtree import STRtree
 from sqlalchemy import create_engine, text
+import altair as alt
 
 LOGO_MIAA_URL = (
     "https://raw.githubusercontent.com/Miaa-Aguascalientes/Logos/"
