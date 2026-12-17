@@ -17,6 +17,7 @@ from zoneinfo import ZoneInfo
 import numpy as np
 import openpyxl
 import pandas as pd
+import plotly.graph_objects as go
 import pydeck as pdk
 import streamlit as st
 from shapely.geometry import Point, shape
@@ -1914,7 +1915,7 @@ def render_pestana_periodos_facturacion():
                     st.error(f"Error durante la carga a PostgreSQL: {exc}")
 
     # ==========================================================================
-    # Bloque inferior del tablero: Tabla por periodo y Gráfico de líneas
+    # Bloque inferior del tablero: Tabla por periodo y Gráfico de líneas y puntos
     # ==========================================================================
     st.divider()
     st.subheader("Registros y valores por periodo en base de datos")
@@ -1923,7 +1924,7 @@ def render_pestana_periodos_facturacion():
         st.info("Aún no hay datos por periodo para mostrar en la tabla o el gráfico de líneas.")
     else:
         metrica_linea = st.selectbox(
-            "Indicador para el gráfico de líneas por periodo",
+            "Indicador para el gráfico de líneas y puntos por periodo",
             options=["Registros", "Volumen_m3", "Importe_$"],
             index=0,
             key="metrica_linea_periodos",
