@@ -1932,9 +1932,64 @@ def render_pestana_periodos_facturacion():
         col_graf, col_tab = st.columns([1.4, 1], gap="medium")
         with col_graf:
             with st.container(border=True):
-                st.caption(f"Gráfico de líneas — {metrica_linea} por Periodo")
-                df_chart = df_resumen_periodos.set_index("Periodo")[[metrica_linea]]
-                st.line_chart(df_chart, use_container_width=True, height=300)
+                st.caption(f"Gráfico de líneas y puntos — {metrica_linea} por Periodo")
+                valores_y = df_resumen_periodos[metrica_linea].astype(float)
+                periodos_x = df_resumen_periodos["Periodo"].astype(str).tolist()
+
+                y_min = float(valores_y.min())
+                y_max = float(valores_y.max())
+                rango_y = y_max - y_min
+                if rango_y > 0:
+                    margen = rango_y * 0.20
+                    y_range = [max(0.0, y_min - margen), y_max + margen]
+                else:
+                    margen = max(abs(y_min) * 0.02, 1.0)
+                    y_range = [max(0.0, y_min - margen), y_max + margen]
+
+                es_moneda = metrica_linea == "Importe_$"
+                hover_tpl = (
+                    "<b>Periodo:</b> %{x}<br>"
+                    f"<b>{metrica_linea}:</b> "
+                    + ("$%{y:,.0f}<extra></extra>" if es_moneda else "%{y:,.0f}<extra></extra>")
+                )
+
+                fig_periodos = go.Figure()
+                fig_periodos.add_trace(
+                    go.Scatter(
+                        x=periodos_x,
+                        y=valores_y,
+                        mode="lines+markers",
+                        line=dict(color="#0077b6", width=3),
+                        marker=dict(
+                            size=8,
+                            color="#005b96",
+                            line=dict(color="#ffffff", width=1.5),
+                        ),
+                        hovertemplate=hover_tpl,
+                    )
+                )
+                fig_periodos.update_layout(
+                    height=300,
+                    margin=dict(l=10, r=15, t=15, b=45),
+                    plot_bgcolor="#ffffff",
+                    paper_bgcolor="#ffffff",
+                    hovermode="x unified",
+                    xaxis=dict(
+                        title="",
+                        showgrid=True,
+                        gridcolor="#e2e8f0",
+                        tickangle=-25 if len(periodos_x) > 6 else 0,
+                    ),
+                    yaxis=dict(
+                        title="",
+                        range=y_range,
+                        tickformat="$,.0f" if es_moneda else ",.0f",
+                        showgrid=True,
+                        gridcolor="#e2e8f0",
+                        zeroline=False,
+                    ),
+                )
+                st.plotly_chart(fig_periodos, use_container_width=True)
 
         with col_tab:
             with st.container(border=True):
