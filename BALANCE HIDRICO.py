@@ -36,6 +36,7 @@ PERIODOS_TABLE = "Periodos_facturacion"
 CAMPO_FID = "fid"
 CAMPO_ULTIMA_ACTUALIZACION = "Ultima actualizacion"
 CAMPO_PREDIO = "Predio"
+CAMPO_PERIODO = "Periodo"
 
 PADRON_ESQUEMA_CAMPOS: dict[str, str] = {
     "fid": "int8",
@@ -283,8 +284,6 @@ CACHE_DIR.mkdir(exist_ok=True)
 
 # ==============================================================================
 # SECCIÓN 2: Consola de registros, limpieza de sectores y conexión a PostgreSQL
-# Sirve para registrar eventos con hora de CDMX, validar/limpiar los nombres de
-# sector y mantener un pool de conexión reutilizable hacia PostgreSQL.
 # ==============================================================================
 def _init_consola():
     if "consola_logs" not in st.session_state:
@@ -369,8 +368,6 @@ def get_engine():
 
 # ==============================================================================
 # SECCIÓN 3: Rutas de caché en disco y conteo total en PostgreSQL
-# Sirve para ubicar los archivos comprimidos de caché y consultar el total de
-# registros existentes en "Usuarios"."usuarios_miaa" para el KPI principal.
 # ==============================================================================
 def _ruta_cache_total_bd() -> Path:
     return CACHE_DIR / "total_usuarios_bd.pkl.gz"
@@ -416,8 +413,6 @@ def obtener_total_usuarios_bd(forzar_bd: bool = False) -> int:
 
 # ==============================================================================
 # SECCIÓN 4: Carga de sectores hidráulicos ("Sectorizacion"."sectores_hidr")
-# Sirve para extraer los polígonos de sectores en EPSG:4326 y convertirlos a
-# la estructura de geometrías que consume pydeck.PolygonLayer.
 # ==============================================================================
 @st.cache_data(ttl=86400, persist="disk", show_spinner="Cargando sectores hidráulicos...")
 def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
@@ -494,11 +489,8 @@ def cargar_sectores(forzar_bd: bool = False) -> list[dict]:
 
 # ==============================================================================
 # SECCIÓN 5: Cruce espacial (STRtree) y carga de usuarios ("Usuarios"."usuarios_miaa")
-# Sirve para leer las coordenadas de usuarios en lotes, determinar en qué
-# sector cae cada punto mediante shapely.STRtree y guardar el resultado en caché.
 # ==============================================================================
 def _cruce_espacial_puntos_sectores(df: pd.DataFrame, sectores_data: list[dict]) -> pd.Series:
-    """Asigna a cada fila de df el nombre de 'sector' donde cae su punto (lon, lat)."""
     if df.empty or not sectores_data:
         return pd.Series(["Sin sector"] * len(df), index=df.index)
 
@@ -636,14 +628,11 @@ def cargar_usuarios(
 
 # ==============================================================================
 # SECCIÓN 6: Sincronización rápida del campo sector_hidr en PostgreSQL
-# Sirve para guardar en la columna "sector_hidr" de "Usuarios"."usuarios_miaa"
-# el sector asignado a cada cliente en lotes grandes reportando avance en vivo.
 # ==============================================================================
 def sincronizar_sector_hidr_en_tabla(
     df_con_sector: pd.DataFrame,
     consola_slot=None,
 ) -> int:
-    """Actualiza "Usuarios"."usuarios_miaa"."sector_hidr" en lotes y reporta avance."""
     if df_con_sector.empty:
         log_consola("No hay registros cargados para sincronizar.", "WARN")
         return 0
@@ -732,9 +721,7 @@ def sincronizar_sector_hidr_en_tabla(
 
 
 # ==============================================================================
-# SECCIÓN 6B: Lectura ultra-rápida y utilidades comunes para Excel y COPY
-# Sirve para leer archivos Excel grandes con calamine o streaming openpyxl
-# read_only, normalizar tipos y convertir DataFrames a TSV para PostgreSQL COPY.
+# SECCIÓN 6B: Lectura ultra-rápida y utilidades comunes para Excel, CSV y COPY
 # ==============================================================================
 def _normalizar_nombre_col(nombre: object) -> str:
     return " ".join(str(nombre or "").strip().split()).lower()
@@ -759,6 +746,76 @@ def _actualizar_progreso(
         progreso_bar.progress(pct, text=f"{pct * 100:.1f}%")
     if estado_txt is not None:
         estado_txt.text(mensaje)
+
+
+def _detectar_separador_y_encoding_csv(raw_bytes: bytes) -> tuple[str, str]:
+    muestra = raw_bytes[:16_384]
+    encoding = "utf-8-sig"
+    texto_muestra = ""
+    for enc in ("utf-8-sig", "utf-8", "latin1"):
+        try:
+            texto_muestra = muestra.decode(enc)
+            encoding = enc
+            break
+        except UnicodeDecodeError:
+            continue
+
+    primera_linea = texto_muestra.splitlines()[0] if texto_muestra.splitlines() else ","
+    sep = ";" if primera_linea.count(";") > primera_linea.count(",") else ","
+    return sep, encoding
+
+
+def _leer_csv_con_progreso(
+    raw_bytes: bytes,
+    filename: str,
+    progreso_bar=None,
+    estado_txt=None,
+    pct_inicio: float = 0.05,
+    pct_fin: float = 0.78,
+) -> tuple[pd.DataFrame, str]:
+    sep, encoding = _detectar_separador_y_encoding_csv(raw_bytes)
+    total_bytes = max(len(raw_bytes), 1)
+    rango = max(pct_fin - pct_inicio, 0.01)
+
+    _actualizar_progreso(
+        progreso_bar,
+        estado_txt,
+        pct_inicio,
+        f"Leyendo CSV '{filename}' (sep='{sep}', {encoding})...",
+    )
+
+    chunks = []
+    filas_leidas = 0
+    chunksize = 50_000
+
+    reader = pd.read_csv(
+        io.BytesIO(raw_bytes),
+        sep=sep,
+        encoding=encoding,
+        dtype=str,
+        low_memory=False,
+        chunksize=chunksize,
+    )
+    for chunk in reader:
+        chunks.append(chunk)
+        filas_leidas += len(chunk)
+        pos_estimada = min(1.0, (filas_leidas * 120.0) / total_bytes)
+        frac = min(pct_fin - 0.02, pct_inicio + rango * max(pos_estimada, 0.05))
+        _actualizar_progreso(
+            progreso_bar,
+            estado_txt,
+            frac,
+            f"Leyendo '{filename}': {filas_leidas:,} filas...",
+        )
+
+    df = pd.concat(chunks, ignore_index=True) if chunks else pd.DataFrame()
+    _actualizar_progreso(
+        progreso_bar,
+        estado_txt,
+        pct_fin,
+        f"CSV '{filename}' leído ({len(df):,} filas).",
+    )
+    return df, f"csv({sep},{encoding})"
 
 
 def _listar_hojas_excel(raw_bytes: bytes, filename: str) -> list[str]:
@@ -900,6 +957,7 @@ def _serie_a_varchar(serie: pd.Series) -> pd.Series:
         return pd.Series(res, index=serie.index, dtype=object)
 
     s = serie.astype(str).str.strip()
+    s = s.str.replace(r"\.0$", "", regex=True)
     mask_nulo = serie.isna() | s.str.lower().isin({"", "nan", "none", "null", "nat", "<na>"})
     return s.astype(object).where(~mask_nulo, None)
 
@@ -908,7 +966,6 @@ def _df_a_buffer_tsv_copy(
     bloque: pd.DataFrame,
     esquema_campos: dict[str, str],
 ) -> io.StringIO:
-    """Convierte un bloque de DataFrame a TSV compatible con PostgreSQL COPY."""
     df_txt = pd.DataFrame(index=bloque.index)
     for col in bloque.columns:
         tipo_pg = esquema_campos.get(col, "varchar")
@@ -1341,8 +1398,9 @@ def render_pestana_subir_padron():
 
 # ==============================================================================
 # SECCIÓN 6D: Pestaña "Subir Periodos de Facturación" ("Usuarios"."Periodos_facturacion")
-# Cruza dos archivos Excel por el campo "Predio", selecciona y normaliza las
-# columnas que coinciden con PERIODOS_ESQUEMA_CAMPOS y sube el resultado con COPY.
+# Lee dos archivos CSV, extrae los campos coincidentes con PERIODOS_ESQUEMA_CAMPOS,
+# los cruza por ["Predio", "Periodo"] (o por "Predio" si "Periodo" solo está en
+# uno de los archivos) y acumula/sube los periodos en bloque con COPY.
 # ==============================================================================
 def obtener_conteo_periodos_bd() -> int:
     engine = get_engine()
@@ -1354,7 +1412,6 @@ def obtener_conteo_periodos_bd() -> int:
 
 
 def _extraer_campos_coincidentes_periodos(df_raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
-    """Extrae únicamente las columnas que coinciden con PERIODOS_ESQUEMA_CAMPOS."""
     mapa_norm = {_normalizar_nombre_col(c): c for c in df_raw.columns}
     data: dict[str, pd.Series] = {}
     encontradas: list[str] = []
@@ -1363,8 +1420,8 @@ def _extraer_campos_coincidentes_periodos(df_raw: pd.DataFrame) -> tuple[pd.Data
         clave = _normalizar_nombre_col(campo_pg)
         if clave not in mapa_norm:
             continue
-        col_excel = mapa_norm[clave]
-        serie = df_raw[col_excel]
+        col_csv = mapa_norm[clave]
+        serie = df_raw[col_csv]
         if tipo_pg == "int8":
             data[campo_pg] = _serie_a_int8(serie)
         elif tipo_pg == "float8":
@@ -1381,41 +1438,32 @@ def _extraer_campos_coincidentes_periodos(df_raw: pd.DataFrame) -> tuple[pd.Data
     if CAMPO_PREDIO in df_out.columns:
         df_out[CAMPO_PREDIO] = _serie_a_varchar(df_out[CAMPO_PREDIO])
         df_out = df_out.dropna(subset=[CAMPO_PREDIO]).reset_index(drop=True)
+    if CAMPO_PERIODO in df_out.columns:
+        df_out[CAMPO_PERIODO] = _serie_a_varchar(df_out[CAMPO_PERIODO])
     return df_out, encontradas
 
 
-def _cruzar_dos_archivos_periodos(
+def _cruzar_dos_csv_periodos(
     raw1: bytes,
     name1: str,
-    hoja1: str,
     raw2: bytes,
     name2: str,
-    hoja2: str,
     progreso_bar=None,
     estado_txt=None,
     consola_slot=None,
-) -> tuple[pd.DataFrame, list[str], list[str], list[str], str, str, int, int]:
+) -> tuple[pd.DataFrame, list[str], list[str], list[str], str, str, int, int, list[str]]:
     t0 = time.perf_counter()
-    _actualizar_progreso(
-        progreso_bar, estado_txt, 0.05, f"Leyendo Archivo 1: '{name1}' ({hoja1})..."
-    )
-    df1_raw, motor1 = _leer_hoja_excel_rapido(
+    df1_raw, motor1 = _leer_csv_con_progreso(
         raw1,
         name1,
-        hoja1,
         progreso_bar=progreso_bar,
         estado_txt=estado_txt,
         pct_inicio=0.05,
         pct_fin=0.40,
     )
-
-    _actualizar_progreso(
-        progreso_bar, estado_txt, 0.42, f"Leyendo Archivo 2: '{name2}' ({hoja2})..."
-    )
-    df2_raw, motor2 = _leer_hoja_excel_rapido(
+    df2_raw, motor2 = _leer_csv_con_progreso(
         raw2,
         name2,
-        hoja2,
         progreso_bar=progreso_bar,
         estado_txt=estado_txt,
         pct_inicio=0.42,
@@ -1423,7 +1471,7 @@ def _cruzar_dos_archivos_periodos(
     )
 
     _actualizar_progreso(
-        progreso_bar, estado_txt, 0.82, "Extrayendo campos coincidentes y cruzando por 'Predio'..."
+        progreso_bar, estado_txt, 0.82, "Extrayendo campos coincidentes y cruzando registros..."
     )
     df1, cols1 = _extraer_campos_coincidentes_periodos(df1_raw)
     df2, cols2 = _extraer_campos_coincidentes_periodos(df2_raw)
@@ -1433,50 +1481,75 @@ def _cruzar_dos_archivos_periodos(
     if CAMPO_PREDIO not in df2.columns:
         raise ValueError(f"El Archivo 2 ('{name2}') no contiene la columna '{CAMPO_PREDIO}'.")
 
-    df1 = df1.drop_duplicates(subset=[CAMPO_PREDIO], keep="first")
-    df2 = df2.drop_duplicates(subset=[CAMPO_PREDIO], keep="first")
+    tiene_per1 = CAMPO_PERIODO in df1.columns and df1[CAMPO_PERIODO].notna().any()
+    tiene_per2 = CAMPO_PERIODO in df2.columns and df2[CAMPO_PERIODO].notna().any()
 
-    df_merge = pd.merge(
-        df1,
-        df2,
-        on=CAMPO_PREDIO,
-        how="outer",
-        suffixes=("__a1", "__a2"),
-    )
+    if tiene_per1 and tiene_per2:
+        llaves_cruce = [CAMPO_PREDIO, CAMPO_PERIODO]
+        df1 = df1.dropna(subset=[CAMPO_PERIODO]).drop_duplicates(subset=llaves_cruce, keep="first")
+        df2 = df2.dropna(subset=[CAMPO_PERIODO]).drop_duplicates(subset=llaves_cruce, keep="first")
+        df_merge = pd.merge(
+            df1,
+            df2,
+            on=llaves_cruce,
+            how="outer",
+            suffixes=("__a1", "__a2"),
+        )
+    else:
+        llaves_cruce = [CAMPO_PREDIO]
+        df1 = df1.drop_duplicates(subset=llaves_cruce, keep="first")
+        df2 = df2.drop_duplicates(subset=llaves_cruce, keep="first")
+        df_merge = pd.merge(
+            df1,
+            df2,
+            on=llaves_cruce,
+            how="outer",
+            suffixes=("__a1", "__a2"),
+        )
 
     columnas_finales: list[str] = []
     columnas_faltantes: list[str] = []
     data_final: dict[str, pd.Series] = {}
 
     for campo_pg in PERIODOS_ESQUEMA_CAMPOS.keys():
-        if campo_pg == CAMPO_PREDIO:
-            data_final[campo_pg] = df_merge[CAMPO_PREDIO]
-            columnas_finales.append(campo_pg)
-        elif campo_pg in df_merge.columns:
+        if campo_pg in df_merge.columns:
             data_final[campo_pg] = df_merge[campo_pg]
             columnas_finales.append(campo_pg)
         elif f"{campo_pg}__a1" in df_merge.columns or f"{campo_pg}__a2" in df_merge.columns:
-            s1 = df_merge[f"{campo_pg}__a1"] if f"{campo_pg}__a1" in df_merge.columns else pd.Series([None] * len(df_merge))
-            s2 = df_merge[f"{campo_pg}__a2"] if f"{campo_pg}__a2" in df_merge.columns else pd.Series([None] * len(df_merge))
+            s1 = (
+                df_merge[f"{campo_pg}__a1"]
+                if f"{campo_pg}__a1" in df_merge.columns
+                else pd.Series([None] * len(df_merge))
+            )
+            s2 = (
+                df_merge[f"{campo_pg}__a2"]
+                if f"{campo_pg}__a2" in df_merge.columns
+                else pd.Series([None] * len(df_merge))
+            )
             data_final[campo_pg] = s1.combine_first(s2)
             columnas_finales.append(campo_pg)
         else:
             columnas_faltantes.append(campo_pg)
 
     df_final = pd.DataFrame(data_final)
+    periodos_detectados: list[str] = []
+    if CAMPO_PERIODO in df_final.columns:
+        periodos_detectados = sorted(
+            {str(p).strip() for p in df_final[CAMPO_PERIODO].dropna().tolist() if str(p).strip()}
+        )
+
     dt = time.perf_counter() - t0
     _actualizar_progreso(
         progreso_bar,
         estado_txt,
         1.0,
-        f"Cruce completado en {dt:.2f}s: {len(df_final):,} predios únicos x {len(columnas_finales)} columnas.",
+        f"Cruce completado en {dt:.2f}s: {len(df_final):,} registros x {len(columnas_finales)} columnas.",
     )
 
     log_consola(
-        f"Cruce Periodos_facturacion listo en {dt:.2f}s: "
-        f"Archivo 1 ({len(df1):,} predios, {len(cols1)} cols) + "
-        f"Archivo 2 ({len(df2):,} predios, {len(cols2)} cols) -> "
-        f"{len(df_final):,} registros finales x {len(columnas_finales)} cols.",
+        f"Cruce Periodos_facturacion listo en {dt:.2f}s por {llaves_cruce}: "
+        f"CSV 1 ({len(df1):,}, {len(cols1)} cols) + CSV 2 ({len(df2):,}, {len(cols2)} cols) -> "
+        f"{len(df_final):,} filas | Periodos: {', '.join(periodos_detectados) if periodos_detectados else 'N/D'}.",
         "OK",
     )
     if consola_slot is not None:
@@ -1485,12 +1558,23 @@ def _cruzar_dos_archivos_periodos(
             unsafe_allow_html=True,
         )
 
-    return df_final, cols1, cols2, columnas_faltantes, motor1, motor2, len(df1), len(df2)
+    return (
+        df_final,
+        cols1,
+        cols2,
+        columnas_faltantes,
+        motor1,
+        motor2,
+        len(df1),
+        len(df2),
+        periodos_detectados,
+    )
 
 
 def subir_periodos_a_postgres(
     df_preparado: pd.DataFrame,
-    reemplazar_tabla: bool = False,
+    modo_escritura: str = "acumular",
+    periodos_archivo: list[str] | None = None,
     tam_lote: int = 25_000,
     progreso_bar=None,
     estado_txt=None,
@@ -1510,15 +1594,14 @@ def subir_periodos_a_postgres(
     num_lotes = (n_filas + tam_lote - 1) // tam_lote
     t0 = time.perf_counter()
 
-    accion_txt = "TRUNCATE + COPY" if reemplazar_tabla else "COPY (agregar registros)"
     _actualizar_progreso(
         progreso_bar,
         estado_txt,
         0.0,
-        f"Iniciando {accion_txt} hacia {destino_copy} ({num_lotes} lote(s))...",
+        f"Iniciando carga hacia {destino_copy} ({num_lotes} lote(s))...",
     )
     log_consola(
-        f"Carga en {destino_copy}: {accion_txt} | {n_filas:,} filas x {len(columnas)} cols | "
+        f"Carga en {destino_copy} [modo={modo_escritura}]: {n_filas:,} filas x {len(columnas)} cols | "
         f"{num_lotes} lote(s) de {tam_lote:,}.",
         "BD",
     )
@@ -1534,8 +1617,13 @@ def subir_periodos_a_postgres(
     with engine.begin() as conn:
         raw_conn = conn.connection
         with raw_conn.cursor() as cur:
-            if reemplazar_tabla:
+            if modo_escritura == "truncar_todo":
                 cur.execute(f"TRUNCATE TABLE {destino_copy};")
+            elif modo_escritura == "reemplazar_periodos" and periodos_archivo and CAMPO_PERIODO in columnas:
+                cur.execute(
+                    f'DELETE FROM {destino_copy} WHERE BTRIM("{CAMPO_PERIODO}"::text) = ANY(%s);',
+                    (periodos_archivo,),
+                )
 
             for idx_lote, inicio in enumerate(range(0, n_filas, tam_lote), start=1):
                 fin = min(inicio + tam_lote, n_filas)
@@ -1587,7 +1675,7 @@ def subir_periodos_a_postgres(
 
 def render_pestana_periodos_facturacion():
     _init_consola()
-    st.subheader(f'Subir y cruzar archivos hacia "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"')
+    st.subheader(f'Subir y cruzar archivos CSV hacia "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"')
 
     col_info1, col_info2, col_info3 = st.columns(3)
     try:
@@ -1597,31 +1685,31 @@ def render_pestana_periodos_facturacion():
         st.warning(f"No se pudo consultar el conteo actual de Periodos_facturacion: {exc}")
 
     with col_info1:
-        st.metric("Registros actuales en BD", f"{total_periodos_actual:,}")
+        st.metric("Registros acumulados en BD", f"{total_periodos_actual:,}")
     with col_info2:
         st.metric("Campos del esquema", f"{len(PERIODOS_ESQUEMA_CAMPOS)}")
     with col_info3:
-        st.metric("Llave de cruce", CAMPO_PREDIO)
+        st.metric("Llave de cruce", f"{CAMPO_PREDIO} + {CAMPO_PERIODO}")
 
     col_izq, col_der = st.columns([2.2, 1], gap="medium")
     consola_periodos_slot = None
     tam_lote_per = 25_000
-    reemplazar_tabla = False
+    modo_escritura = "acumular"
 
     with col_izq:
         with st.container(border=True):
             c_up1, c_up2 = st.columns(2, gap="medium")
             with c_up1:
                 archivo1 = st.file_uploader(
-                    "Archivo Excel 1 (.xlsx o .xls)",
-                    type=["xlsx", "xls"],
-                    key="uploader_periodos_excel_1",
+                    "Archivo CSV 1 (.csv)",
+                    type=["csv"],
+                    key="uploader_periodos_csv_1",
                 )
             with c_up2:
                 archivo2 = st.file_uploader(
-                    "Archivo Excel 2 (.xlsx o .xls)",
-                    type=["xlsx", "xls"],
-                    key="uploader_periodos_excel_2",
+                    "Archivo CSV 2 (.csv)",
+                    type=["csv"],
+                    key="uploader_periodos_csv_2",
                 )
 
             c_opt1, c_opt2 = st.columns(2, gap="medium")
@@ -1633,13 +1721,22 @@ def render_pestana_periodos_facturacion():
                     key="tam_lote_periodos",
                 )
             with c_opt2:
-                modo_carga = st.radio(
+                modo_sel = st.radio(
                     "Modo de escritura en BD",
-                    options=["Agregar registros (INSERT/COPY)", "Reemplazar tabla (TRUNCATE + COPY)"],
+                    options=[
+                        "Acumular periodos (COPY sin borrar)",
+                        "Reemplazar solo los periodos del archivo (DELETE periodo + COPY)",
+                        "Reemplazar toda la tabla (TRUNCATE + COPY)",
+                    ],
                     index=0,
                     key="modo_carga_periodos",
                 )
-                reemplazar_tabla = modo_carga.startswith("Reemplazar")
+                if modo_sel.startswith("Reemplazar solo"):
+                    modo_escritura = "reemplazar_periodos"
+                elif modo_sel.startswith("Reemplazar toda"):
+                    modo_escritura = "truncar_todo"
+                else:
+                    modo_escritura = "acumular"
 
             if archivo1 is None or archivo2 is None:
                 st.session_state.pop("periodos_cache_key", None)
@@ -1649,66 +1746,35 @@ def render_pestana_periodos_facturacion():
                 raw2 = archivo2.getvalue()
                 h1 = _hash_bytes_archivo(raw1)
                 h2 = _hash_bytes_archivo(raw2)
+                cache_key = f"{h1}||{h2}"
 
-                try:
-                    hojas1 = _listar_hojas_excel(raw1, archivo1.name)
-                except Exception as exc:
-                    st.error(f"Error al inspeccionar hojas del Archivo 1: {exc}")
-                    hojas1 = []
+                if st.session_state.get("periodos_cache_key") != cache_key:
+                    st.session_state.pop("periodos_cache_payload", None)
 
-                try:
-                    hojas2 = _listar_hojas_excel(raw2, archivo2.name)
-                except Exception as exc:
-                    st.error(f"Error al inspeccionar hojas del Archivo 2: {exc}")
-                    hojas2 = []
+                cruzar_click = st.button(
+                    "🔀 Leer y cruzar ambos CSV por Predio y Periodo",
+                    type="secondary",
+                    use_container_width=True,
+                    key="btn_cruzar_periodos",
+                )
 
-                if hojas1 and hojas2:
-                    c_h1, c_h2 = st.columns(2, gap="medium")
-                    with c_h1:
-                        hoja1_sel = st.selectbox(
-                            "Hoja del Archivo 1",
-                            options=hojas1,
-                            index=0,
-                            key="hoja_periodos_1",
+                if cruzar_click:
+                    prog_cruce = st.progress(0.0, text="0.0%")
+                    estado_cruce = st.empty()
+                    try:
+                        payload = _cruzar_dos_csv_periodos(
+                            raw1=raw1,
+                            name1=archivo1.name,
+                            raw2=raw2,
+                            name2=archivo2.name,
+                            progreso_bar=prog_cruce,
+                            estado_txt=estado_cruce,
+                            consola_slot=None,
                         )
-                    with c_h2:
-                        hoja2_sel = st.selectbox(
-                            "Hoja del Archivo 2",
-                            options=hojas2,
-                            index=0,
-                            key="hoja_periodos_2",
-                        )
-
-                    cache_key = f"{h1}::{hoja1_sel}||{h2}::{hoja2_sel}"
-                    if st.session_state.get("periodos_cache_key") != cache_key:
-                        st.session_state.pop("periodos_cache_payload", None)
-
-                    cruzar_click = st.button(
-                        "🔀 Leer y cruzar ambos archivos por Predio",
-                        type="secondary",
-                        use_container_width=True,
-                        key="btn_cruzar_periodos",
-                    )
-
-                    if cruzar_click:
-                        prog_cruce = st.progress(0.0, text="0.0%")
-                        estado_cruce = st.empty()
-                        try:
-                            payload = _cruzar_dos_archivos_periodos(
-                                raw1=raw1,
-                                name1=archivo1.name,
-                                hoja1=hoja1_sel,
-                                raw2=raw2,
-                                name2=archivo2.name,
-                                hoja2=hoja2_sel,
-                                progreso_bar=prog_cruce,
-                                estado_txt=estado_cruce,
-                                consola_slot=None,
-                            )
-                            st.session_state.periodos_cache_key = cache_key
-                            st.session_state.periodos_cache_payload = payload
-                        except Exception as exc:
-                            st.error(f"Error al leer o cruzar los archivos: {exc}")
+                        st.session_state.periodos_cache_key = cache_key
+                        st.session_state.periodos_cache_payload = payload
+                    except Exception as exc:
+                        st.error(f"Error al leer o cruzar los archivos CSV: {exc}")
 
     with col_der:
         consola_periodos_slot = st.empty()
@@ -1728,26 +1794,41 @@ def render_pestana_periodos_facturacion():
 
     payload_per = st.session_state.get("periodos_cache_payload")
     if archivo1 is not None and archivo2 is not None and payload_per is not None:
-        df_cruce, cols1, cols2, cols_faltantes, motor1, motor2, n1, n2 = payload_per
+        (
+            df_cruce,
+            cols1,
+            cols2,
+            cols_faltantes,
+            motor1,
+            motor2,
+            n1,
+            n2,
+            periodos_detectados,
+        ) = payload_per
         with col_izq:
             st.write(
-                f"**Archivo 1:** `{len(cols1)}` campos (`{n1:,}` predios, `{motor1}`) | "
-                f"**Archivo 2:** `{len(cols2)}` campos (`{n2:,}` predios, `{motor2}`) | "
+                f"**CSV 1:** `{len(cols1)}` campos (`{n1:,}` filas, `{motor1}`) | "
+                f"**CSV 2:** `{len(cols2)}` campos (`{n2:,}` filas, `{motor2}`) | "
                 f"**Resultado cruzado:** `{len(df_cruce):,}` registros x `{len(df_cruce.columns)}` columnas"
             )
+            if periodos_detectados:
+                st.write(
+                    "**Periodos detectados en cruce:** "
+                    + ", ".join(f"`{p}`" for p in periodos_detectados)
+                )
             st.caption(
-                f"Campos tomados Archivo 1: {', '.join(cols1)}  |  "
-                f"Campos tomados Archivo 2: {', '.join(cols2)}"
+                f"Campos tomados CSV 1: {', '.join(cols1)}  |  "
+                f"Campos tomados CSV 2: {', '.join(cols2)}"
             )
 
             if cols_faltantes:
                 st.warning(
-                    f"Campos del esquema no encontrados en ninguno de los dos archivos ({len(cols_faltantes)}): "
+                    f"Campos del esquema no encontrados en ninguno de los dos CSV ({len(cols_faltantes)}): "
                     + ", ".join(f"`{c}`" for c in cols_faltantes)
                 )
             else:
                 st.success(
-                    f"Todos los {len(PERIODOS_ESQUEMA_CAMPOS)} campos de `Periodos_facturacion` fueron cubiertos entre ambos archivos."
+                    f"Todos los {len(PERIODOS_ESQUEMA_CAMPOS)} campos de `Periodos_facturacion` fueron cubiertos entre ambos CSV."
                 )
 
             with st.expander("Ver vista previa de datos cruzados (primeras 20 filas)", expanded=True):
@@ -1765,7 +1846,8 @@ def render_pestana_periodos_facturacion():
                 try:
                     subir_periodos_a_postgres(
                         df_preparado=df_cruce,
-                        reemplazar_tabla=reemplazar_tabla,
+                        modo_escritura=modo_escritura,
+                        periodos_archivo=periodos_detectados,
                         tam_lote=int(tam_lote_per),
                         progreso_bar=prog_subida_per,
                         estado_txt=estado_subida_per,
@@ -1781,8 +1863,6 @@ def render_pestana_periodos_facturacion():
 
 # ==============================================================================
 # SECCIÓN 7: Tarjetas KPI, mapa Pydeck seleccionable y consola a la derecha
-# Sirve para mostrar indicadores, permitir seleccionar tanto puntos como polígonos
-# de sector en el mapa, mostrar el detalle de la selección y mantener la consola.
 # ==============================================================================
 def _render_kpi_cards(
     total_bd: int,
@@ -1861,7 +1941,6 @@ def _extraer_seleccion_mapa(
     records_sin: list[dict],
     poligonos_con_info: list[dict],
 ) -> tuple[str | None, dict | None]:
-    """Devuelve ('punto', registro_punto) o ('poligono', registro_poligono) si hay selección."""
     if not event_state or not getattr(event_state, "selection", None):
         return None, None
     indices_por_capa = event_state.selection.indices or {}
@@ -2164,7 +2243,6 @@ def render_visor_interactivo(
 
 
 def _asegurar_datos_mapa_cargados(limite: int | None, opcion_carga: str, forzar_bd: bool):
-    """Carga los datos del mapa únicamente cuando se solicita explícitamente."""
     total_bd = obtener_total_usuarios_bd(forzar_bd=forzar_bd)
     sectores_data = cargar_sectores(forzar_bd=forzar_bd)
     df_usuarios = cargar_usuarios(
