@@ -1425,9 +1425,9 @@ def _resumir_volumen_e_importe_df(df: pd.DataFrame) -> tuple[float, float, pd.Da
         df_grp = (
             df_tmp.groupby("Periodo", as_index=False)
             .agg(
-                Registros=("Periodo", "count"),
-                Volumen_m3=("Volumen_m3", "sum"),
-                Importe_$=("Importe_$", "sum"),
+                Registros=pd.NamedAgg(column="Periodo", aggfunc="count"),
+                Volumen_m3=pd.NamedAgg(column="Volumen_m3", aggfunc="sum"),
+                Importe_$=pd.NamedAgg(column="Importe_$", aggfunc="sum"),
             )
         )
         orden_idx = sorted(
