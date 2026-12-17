@@ -11,6 +11,7 @@ import io
 import json
 import pickle
 from pathlib import Path
+import re
 import time
 from zoneinfo import ZoneInfo
 import numpy as np
@@ -1326,14 +1327,53 @@ def render_pestana_subir_padron():
 # Lee dos archivos CSV, extrae los campos coincidentes (incluyendo alias como
 # "Lec Actual" -> "LectActual" y "Lec Anterior" -> "LecAnterior"), los cruza
 # por ["Predio", "Periodo"] (o "Predio") y sube el resultado en bloque con COPY.
+# Incluye desglose por periodo, tabla y gráfico de líneas hasta abajo.
 # ==============================================================================
-def obtener_conteo_periodos_bd() -> int:
+def _clave_orden_periodo(periodo: str) -> tuple[int, int, str]:
+    s = str(periodo or "").strip()
+    m = re.match(r"^M-(\d{1,2})-(\d{4})$", s, flags=re.IGNORECASE)
+    if m:
+        mes = int(m.group(1))
+        anio = int(m.group(2))
+        return (anio, mes, s)
+    return (9999, 99, s)
+
+
+@st.cache_data(ttl=120, show_spinner=False)
+def obtener_resumen_periodos_bd(refresh_token: int = 0) -> pd.DataFrame:
+    _ = refresh_token
     engine = get_engine()
+    query = text(
+        f"""
+        SELECT
+            COALESCE(NULLIF(BTRIM("{CAMPO_PERIODO}"::text), ''), 'Sin periodo') AS "Periodo",
+            COUNT(*)::bigint AS "Registros",
+            COALESCE(SUM(COALESCE("{CAMPO_PERIODO}" IS NOT NULL, FALSE)::int), 0)::bigint AS "Con_periodo",
+            COALESCE(SUM(COALESCE("Volumen facturado", 0)), 0)::bigint AS "Volumen_m3",
+            COALESCE(SUM(COALESCE("Importe Serv. Periodo", 0)), 0)::bigint AS "Importe_$"
+        FROM "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"
+        GROUP BY 1;
+        """
+    )
     with engine.connect() as conn:
-        total = conn.execute(
-            text(f'SELECT COUNT(*) FROM "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}";')
-        ).scalar()
-    return int(total or 0)
+        df = pd.read_sql(query, conn)
+
+    if df.empty:
+        return pd.DataFrame(
+            columns=["Periodo", "Registros", "Volumen_m3", "Importe_$"]
+        )
+
+    df["Periodo"] = df["Periodo"].astype(str).str.strip()
+    df["Registros"] = pd.to_numeric(df["Registros"], errors="coerce").fillna(0).astype(np.int64)
+    df["Volumen_m3"] = pd.to_numeric(df["Volumen_m3"], errors="coerce").fillna(0).astype(np.int64)
+    df["Importe_$"] = pd.to_numeric(df["Importe_$"], errors="coerce").fillna(0).astype(np.int64)
+
+    orden_idx = sorted(
+        range(len(df)),
+        key=lambda i: _clave_orden_periodo(str(df.iloc[i]["Periodo"])),
+    )
+    df = df.iloc[orden_idx].reset_index(drop=True)
+    return df[["Periodo", "Registros", "Volumen_m3", "Importe_$"]]
 
 
 def _extraer_campos_coincidentes_periodos(df_raw: pd.DataFrame) -> tuple[pd.DataFrame, list[str]]:
@@ -1459,7 +1499,8 @@ def _cruzar_dos_csv_periodos(
     periodos_detectados: list[str] = []
     if CAMPO_PERIODO in df_final.columns:
         periodos_detectados = sorted(
-            {str(p).strip() for p in df_final[CAMPO_PERIODO].dropna().tolist() if str(p).strip()}
+            {str(p).strip() for p in df_final[CAMPO_PERIODO].dropna().tolist() if str(p).strip()},
+            key=_clave_orden_periodo,
         )
 
     dt = time.perf_counter() - t0
@@ -1578,6 +1619,10 @@ def subir_periodos_a_postgres(
     )
     _render_consola_en_slot(consola_slot)
 
+    st.session_state["periodos_resumen_refresh"] = (
+        int(st.session_state.get("periodos_resumen_refresh", 0)) + 1
+    )
+
     return procesadas
 
 
@@ -1585,19 +1630,34 @@ def render_pestana_periodos_facturacion():
     _init_consola()
     st.subheader(f'Subir y cruzar archivos CSV hacia "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"')
 
-    col_info1, col_info2, col_info3 = st.columns(3)
+    refresh_token = int(st.session_state.get("periodos_resumen_refresh", 0))
     try:
-        total_periodos_actual = obtener_conteo_periodos_bd()
+        df_resumen_periodos = obtener_resumen_periodos_bd(refresh_token=refresh_token)
     except Exception as exc:
-        total_periodos_actual = 0
-        st.warning(f"No se pudo consultar el conteo actual de Periodos_facturacion: {exc}")
+        df_resumen_periodos = pd.DataFrame(
+            columns=["Periodo", "Registros", "Volumen_m3", "Importe_$"]
+        )
+        st.warning(f"No se pudo consultar el desglose por periodo en BD: {exc}")
 
-    with col_info1:
-        st.metric("Registros acumulados en BD", f"{total_periodos_actual:,}")
-    with col_info2:
-        st.metric("Campos del esquema", f"{len(PERIODOS_ESQUEMA_CAMPOS)}")
-    with col_info3:
-        st.metric("Llave de cruce", f"{CAMPO_PREDIO} + {CAMPO_PERIODO}")
+    if df_resumen_periodos.empty:
+        st.info(
+            f'No hay registros en "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}" todavía.'
+        )
+    else:
+        n_cols_per = min(len(df_resumen_periodos), 6)
+        cols_per = st.columns(n_cols_per)
+        for idx, row in enumerate(df_resumen_periodos.iloc[:n_cols_per].itertuples(index=False)):
+            with cols_per[idx]:
+                st.metric(
+                    label=f"Periodo {row.Periodo}",
+                    value=f"{int(row.Registros):,}",
+                )
+        if len(df_resumen_periodos) > n_cols_per:
+            resumen_extra = " | ".join(
+                f"**{r.Periodo}:** {int(r.Registros):,}"
+                for r in df_resumen_periodos.iloc[n_cols_per:].itertuples(index=False)
+            )
+            st.caption(f"Otros periodos en BD: {resumen_extra}")
 
     col_izq, col_der = st.columns([2.2, 1], gap="medium")
     consola_periodos_slot = None
@@ -1759,9 +1819,43 @@ def render_pestana_periodos_facturacion():
                     st.success(
                         f'Proceso finalizado correctamente en "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}".'
                     )
+                    st.rerun()
                 except Exception as exc:
                     log_consola(f"Error al subir Periodos_facturacion: {exc}", "WARN")
                     st.error(f"Error durante la carga a PostgreSQL: {exc}")
+
+    # ==========================================================================
+    # Bloque inferior del tablero: Tabla por periodo y Gráfico de líneas
+    # ==========================================================================
+    st.divider()
+    st.subheader("Registros y valores por periodo en base de datos")
+
+    if df_resumen_periodos.empty:
+        st.info("Aún no hay datos por periodo para mostrar en la tabla o el gráfico de líneas.")
+    else:
+        metrica_linea = st.selectbox(
+            "Indicador para el gráfico de líneas por periodo",
+            options=["Registros", "Volumen_m3", "Importe_$"],
+            index=0,
+            key="metrica_linea_periodos",
+        )
+
+        col_graf, col_tab = st.columns([1.4, 1], gap="medium")
+        with col_graf:
+            with st.container(border=True):
+                st.caption(f"Gráfico de líneas — {metrica_linea} por Periodo")
+                df_chart = df_resumen_periodos.set_index("Periodo")[[metrica_linea]]
+                st.line_chart(df_chart, use_container_width=True, height=300)
+
+        with col_tab:
+            with st.container(border=True):
+                st.caption("Tabla resumen por Periodo")
+                st.dataframe(
+                    df_resumen_periodos,
+                    use_container_width=True,
+                    height=300,
+                    hide_index=True,
+                )
 
 
 # ==============================================================================
