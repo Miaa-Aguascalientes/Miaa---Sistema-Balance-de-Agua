@@ -1850,8 +1850,22 @@ def render_pestana_periodos_facturacion():
         with col_tab:
             with st.container(border=True):
                 st.caption("Tabla resumen por Periodo")
+                df_tabla_fmt = pd.DataFrame(
+                    {
+                        "Periodo": df_resumen_periodos["Periodo"],
+                        "Registros": df_resumen_periodos["Registros"].map(
+                            lambda v: f"{int(v):,}"
+                        ),
+                        "Volumen_m3": df_resumen_periodos["Volumen_m3"].map(
+                            lambda v: f"{int(v):,}"
+                        ),
+                        "Importe_$": df_resumen_periodos["Importe_$"].map(
+                            lambda v: f"${int(v):,}"
+                        ),
+                    }
+                )
                 st.dataframe(
-                    df_resumen_periodos,
+                    df_tabla_fmt,
                     use_container_width=True,
                     height=300,
                     hide_index=True,
