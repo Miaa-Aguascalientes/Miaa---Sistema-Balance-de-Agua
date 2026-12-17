@@ -139,6 +139,21 @@ PERIODOS_ESQUEMA_CAMPOS: dict[str, str] = {
     "Importe Serv. Periodo": "int8",
 }
 
+PERIODOS_ALIASES_CAMPOS: dict[str, list[str]] = {
+    "LectActual": [
+        "LectActual",
+        "Lec Actual",
+        "Lect Actual",
+        "Lectura Actual",
+    ],
+    "LecAnterior": [
+        "LecAnterior",
+        "Lec Anterior",
+        "Lect Anterior",
+        "Lectura Anterior",
+    ],
+}
+
 st.set_page_config(
     page_title="Mapa de Usuarios y Sectores — MIAA",
     page_icon=FAVICON_MIAA_URL,
@@ -219,60 +234,6 @@ st.markdown(
         color: #0077b6;
         line-height: 1.15;
     }
-    .console-header {
-        background-color: #0b1a29;
-        color: #e2e8f0;
-        border: 1px solid #1e3a5f;
-        border-bottom: none;
-        border-top-left-radius: 10px;
-        border-top-right-radius: 10px;
-        padding: 10px 14px;
-        font-family: Consolas, 'Courier New', monospace;
-        font-size: 0.82rem;
-        font-weight: 700;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-    }
-    .console-box {
-        background-color: #050a10;
-        color: #cbd5e1;
-        border: 1px solid #1e3a5f;
-        border-bottom-left-radius: 10px;
-        border-bottom-right-radius: 10px;
-        padding: 12px 14px;
-        height: 656px;
-        overflow-y: auto;
-        font-family: Consolas, 'Courier New', monospace;
-        font-size: 0.78rem;
-        line-height: 1.5;
-        box-shadow: inset 0 0 12px rgba(0, 0, 0, 0.45);
-    }
-    .log-line {
-        margin-bottom: 6px;
-        padding-bottom: 5px;
-        border-bottom: 1px solid rgba(148, 163, 184, 0.12);
-        word-break: break-word;
-    }
-    .log-time {
-        color: #64748b;
-    }
-    .log-tag-info {
-        color: #00d4ff;
-        font-weight: 700;
-    }
-    .log-tag-ok {
-        color: #00ff88;
-        font-weight: 700;
-    }
-    .log-tag-warn {
-        color: #ffd700;
-        font-weight: 700;
-    }
-    .log-tag-bd {
-        color: #38bdf8;
-        font-weight: 700;
-    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -311,33 +272,16 @@ def log_consola(mensaje: str, nivel: str = "INFO"):
         st.session_state.consola_logs = st.session_state.consola_logs[-250:]
 
 
-def _construir_html_consola(logs: list[dict]) -> str:
-    lineas_html = []
-    for item in reversed(logs):
-        nivel = item.get("nivel", "INFO")
-        if nivel == "OK":
-            tag_cls = "log-tag-ok"
-        elif nivel == "WARN":
-            tag_cls = "log-tag-warn"
-        elif nivel == "BD":
-            tag_cls = "log-tag-bd"
-        else:
-            tag_cls = "log-tag-info"
+def _texto_consola(logs: list[dict]) -> str:
+    lineas = []
+    for item in reversed(logs[-100:]):
+        lineas.append(f"[{item['hora']}] [{item['nivel']}] {item['mensaje']}")
+    return "\n".join(lineas)
 
-        lineas_html.append(
-            f'<div class="log-line">'
-            f'<span class="log-time">[{item["hora"]}]</span> '
-            f'<span class="{tag_cls}">[{nivel}]</span> '
-            f'<span>{item["mensaje"]}</span>'
-            f"</div>"
-        )
-    return (
-        '<div class="console-header">'
-        '<span>🖥 CONSOLA DE REGISTROS</span>'
-        f'<span style="color:#00d4ff;">{len(logs)} eventos</span>'
-        "</div>"
-        f'<div class="console-box">{"".join(lineas_html)}</div>'
-    )
+
+def _render_consola_en_slot(slot):
+    if slot is not None:
+        slot.code(_texto_consola(st.session_state.consola_logs), language="log")
 
 
 def _limpiar_sector(val: object) -> str:
@@ -662,11 +606,7 @@ def sincronizar_sector_hidr_en_tabla(
         f"Preparados {total_lotes:,} clientes en {num_lotes} lote(s) de {tam_lote:,}.",
         "BD",
     )
-    if consola_slot is not None:
-        consola_slot.markdown(
-            _construir_html_consola(st.session_state.consola_logs),
-            unsafe_allow_html=True,
-        )
+    _render_consola_en_slot(consola_slot)
 
     total_actualizados = 0
     with engine.begin() as conn:
@@ -700,22 +640,14 @@ def sincronizar_sector_hidr_en_tabla(
                 f"Lote {idx_lote}/{num_lotes}: +{filas:,} filas actualizadas en {dt_lote:.2f}s (acumulado: {total_actualizados:,}).",
                 "BD",
             )
-            if consola_slot is not None:
-                consola_slot.markdown(
-                    _construir_html_consola(st.session_state.consola_logs),
-                    unsafe_allow_html=True,
-                )
+            _render_consola_en_slot(consola_slot)
 
     dt_total = time.perf_counter() - t0
     log_consola(
         f"Sincronización finalizada en {dt_total:.2f}s: {total_actualizados:,} registros en sector_hidr.",
         "OK",
     )
-    if consola_slot is not None:
-        consola_slot.markdown(
-            _construir_html_consola(st.session_state.consola_logs),
-            unsafe_allow_html=True,
-        )
+    _render_consola_en_slot(consola_slot)
 
     return total_actualizados
 
@@ -725,6 +657,21 @@ def sincronizar_sector_hidr_en_tabla(
 # ==============================================================================
 def _normalizar_nombre_col(nombre: object) -> str:
     return " ".join(str(nombre or "").strip().split()).lower()
+
+
+def _buscar_columna_en_mapa(
+    campo_pg: str,
+    mapa_normalizado: dict[str, object],
+    aliases_map: dict[str, list[str]] | None = None,
+) -> object | None:
+    candidatos = [campo_pg]
+    if aliases_map and campo_pg in aliases_map:
+        candidatos.extend(aliases_map[campo_pg])
+    for cand in candidatos:
+        clave = _normalizar_nombre_col(cand)
+        if clave in mapa_normalizado:
+            return mapa_normalizado[clave]
+    return None
 
 
 def _hash_bytes_archivo(raw_bytes: bytes) -> str:
@@ -743,9 +690,9 @@ def _actualizar_progreso(
 ):
     pct = max(0.0, min(1.0, float(fraccion)))
     if progreso_bar is not None:
-        progreso_bar.progress(pct, text=f"{pct * 100:.1f}%")
+        progreso_bar.progress(pct)
     if estado_txt is not None:
-        estado_txt.text(mensaje)
+        estado_txt.text(f"{pct * 100:.1f}% — {mensaje}")
 
 
 def _detectar_separador_y_encoding_csv(raw_bytes: bytes) -> tuple[str, str]:
@@ -1040,12 +987,11 @@ def preparar_df_padron_desde_excel(
             )
             continue
 
-        clave = _normalizar_nombre_col(campo_pg)
-        if clave not in mapa_normalizado:
+        col_excel = _buscar_columna_en_mapa(campo_pg, mapa_normalizado)
+        if col_excel is None:
             columnas_faltantes.append(campo_pg)
             continue
 
-        col_excel = mapa_normalizado[clave]
         columnas_encontradas.append(campo_pg)
         serie = df_limpio[col_excel]
 
@@ -1110,11 +1056,7 @@ def _obtener_padron_con_progreso(
         f"{len(df_prep):,} filas x {len(cols_ok)} columnas.",
         "OK",
     )
-    if consola_slot is not None:
-        consola_slot.markdown(
-            _construir_html_consola(st.session_state.consola_logs),
-            unsafe_allow_html=True,
-        )
+    _render_consola_en_slot(consola_slot)
 
     return df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw
 
@@ -1170,11 +1112,7 @@ def subir_padron_a_postgres(
         f"{num_lotes} lote(s) de {tam_lote:,}.",
         "BD",
     )
-    if consola_slot is not None:
-        consola_slot.markdown(
-            _construir_html_consola(st.session_state.consola_logs),
-            unsafe_allow_html=True,
-        )
+    _render_consola_en_slot(consola_slot)
 
     engine = get_engine()
     procesadas = 0
@@ -1207,11 +1145,7 @@ def subir_padron_a_postgres(
                     f"(acumulado: {procesadas:,}).",
                     "BD",
                 )
-                if consola_slot is not None:
-                    consola_slot.markdown(
-                        _construir_html_consola(st.session_state.consola_logs),
-                        unsafe_allow_html=True,
-                    )
+                _render_consola_en_slot(consola_slot)
 
             if CAMPO_FID in columnas:
                 cur.execute(
@@ -1237,11 +1171,7 @@ def subir_padron_a_postgres(
         f'(fid: 1..{procesadas:,} | Ultima actualizacion: {fecha_carga.strftime("%d/%m/%Y")}).',
         "OK",
     )
-    if consola_slot is not None:
-        consola_slot.markdown(
-            _construir_html_consola(st.session_state.consola_logs),
-            unsafe_allow_html=True,
-        )
+    _render_consola_en_slot(consola_slot)
 
     return procesadas
 
@@ -1316,7 +1246,7 @@ def render_pestana_subir_padron():
                     )
 
                     if leer_click:
-                        progreso_lectura = st.progress(0.0, text="0.0%")
+                        progreso_lectura = st.progress(0.0)
                         estado_lectura = st.empty()
                         try:
                             payload = _obtener_padron_con_progreso(
@@ -1334,20 +1264,15 @@ def render_pestana_subir_padron():
                             st.error(f"Error al leer el archivo Excel: {exc}")
 
     with col_der:
+        st.caption("🖥 CONSOLA DE REGISTROS")
         consola_padron_slot = st.empty()
-        consola_padron_slot.markdown(
-            _construir_html_consola(st.session_state.consola_logs),
-            unsafe_allow_html=True,
-        )
+        _render_consola_en_slot(consola_padron_slot)
         if st.button("🧹 Limpiar consola", use_container_width=True, key="btn_limpiar_consola_padron"):
             ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
             st.session_state.consola_logs = [
                 {"hora": ahora, "nivel": "INFO", "mensaje": "Consola limpiada."}
             ]
-            consola_padron_slot.markdown(
-                _construir_html_consola(st.session_state.consola_logs),
-                unsafe_allow_html=True,
-            )
+            _render_consola_en_slot(consola_padron_slot)
 
     payload_guardado = st.session_state.get("padron_cache_payload")
     if archivo_excel is not None and payload_guardado is not None:
@@ -1371,7 +1296,7 @@ def render_pestana_subir_padron():
             with st.expander("Ver vista previa de datos normalizados (primeras 20 filas)", expanded=True):
                 st.dataframe(df_prep.head(20), use_container_width=True, height=280)
 
-            progreso_subida = st.progress(0.0, text="0.0%")
+            progreso_subida = st.progress(0.0)
             estado_subida = st.empty()
 
             if st.button(
@@ -1398,9 +1323,9 @@ def render_pestana_subir_padron():
 
 # ==============================================================================
 # SECCIÓN 6D: Pestaña "Subir Periodos de Facturación" ("Usuarios"."Periodos_facturacion")
-# Lee dos archivos CSV, extrae los campos coincidentes con PERIODOS_ESQUEMA_CAMPOS,
-# los cruza por ["Predio", "Periodo"] (o por "Predio" si "Periodo" solo está en
-# uno de los archivos) y acumula/sube los periodos en bloque con COPY.
+# Lee dos archivos CSV, extrae los campos coincidentes (incluyendo alias como
+# "Lec Actual" -> "LectActual" y "Lec Anterior" -> "LecAnterior"), los cruza
+# por ["Predio", "Periodo"] (o "Predio") y sube el resultado en bloque con COPY.
 # ==============================================================================
 def obtener_conteo_periodos_bd() -> int:
     engine = get_engine()
@@ -1417,10 +1342,9 @@ def _extraer_campos_coincidentes_periodos(df_raw: pd.DataFrame) -> tuple[pd.Data
     encontradas: list[str] = []
 
     for campo_pg, tipo_pg in PERIODOS_ESQUEMA_CAMPOS.items():
-        clave = _normalizar_nombre_col(campo_pg)
-        if clave not in mapa_norm:
+        col_csv = _buscar_columna_en_mapa(campo_pg, mapa_norm, PERIODOS_ALIASES_CAMPOS)
+        if col_csv is None:
             continue
-        col_csv = mapa_norm[clave]
         serie = df_raw[col_csv]
         if tipo_pg == "int8":
             data[campo_pg] = _serie_a_int8(serie)
@@ -1552,11 +1476,7 @@ def _cruzar_dos_csv_periodos(
         f"{len(df_final):,} filas | Periodos: {', '.join(periodos_detectados) if periodos_detectados else 'N/D'}.",
         "OK",
     )
-    if consola_slot is not None:
-        consola_slot.markdown(
-            _construir_html_consola(st.session_state.consola_logs),
-            unsafe_allow_html=True,
-        )
+    _render_consola_en_slot(consola_slot)
 
     return (
         df_final,
@@ -1605,11 +1525,7 @@ def subir_periodos_a_postgres(
         f"{num_lotes} lote(s) de {tam_lote:,}.",
         "BD",
     )
-    if consola_slot is not None:
-        consola_slot.markdown(
-            _construir_html_consola(st.session_state.consola_logs),
-            unsafe_allow_html=True,
-        )
+    _render_consola_en_slot(consola_slot)
 
     engine = get_engine()
     procesadas = 0
@@ -1647,11 +1563,7 @@ def subir_periodos_a_postgres(
                     f"(acumulado: {procesadas:,}).",
                     "BD",
                 )
-                if consola_slot is not None:
-                    consola_slot.markdown(
-                        _construir_html_consola(st.session_state.consola_logs),
-                        unsafe_allow_html=True,
-                    )
+                _render_consola_en_slot(consola_slot)
 
     dt_total = time.perf_counter() - t0
     _actualizar_progreso(
@@ -1664,11 +1576,7 @@ def subir_periodos_a_postgres(
         f"Carga completada en {dt_total:.2f}s: {procesadas:,} registros enviados a {destino_copy}.",
         "OK",
     )
-    if consola_slot is not None:
-        consola_slot.markdown(
-            _construir_html_consola(st.session_state.consola_logs),
-            unsafe_allow_html=True,
-        )
+    _render_consola_en_slot(consola_slot)
 
     return procesadas
 
@@ -1759,7 +1667,7 @@ def render_pestana_periodos_facturacion():
                 )
 
                 if cruzar_click:
-                    prog_cruce = st.progress(0.0, text="0.0%")
+                    prog_cruce = st.progress(0.0)
                     estado_cruce = st.empty()
                     try:
                         payload = _cruzar_dos_csv_periodos(
@@ -1777,20 +1685,15 @@ def render_pestana_periodos_facturacion():
                         st.error(f"Error al leer o cruzar los archivos CSV: {exc}")
 
     with col_der:
+        st.caption("🖥 CONSOLA DE REGISTROS")
         consola_periodos_slot = st.empty()
-        consola_periodos_slot.markdown(
-            _construir_html_consola(st.session_state.consola_logs),
-            unsafe_allow_html=True,
-        )
+        _render_consola_en_slot(consola_periodos_slot)
         if st.button("🧹 Limpiar consola", use_container_width=True, key="btn_limpiar_consola_periodos"):
             ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
             st.session_state.consola_logs = [
                 {"hora": ahora, "nivel": "INFO", "mensaje": "Consola limpiada."}
             ]
-            consola_periodos_slot.markdown(
-                _construir_html_consola(st.session_state.consola_logs),
-                unsafe_allow_html=True,
-            )
+            _render_consola_en_slot(consola_periodos_slot)
 
     payload_per = st.session_state.get("periodos_cache_payload")
     if archivo1 is not None and archivo2 is not None and payload_per is not None:
@@ -1834,7 +1737,7 @@ def render_pestana_periodos_facturacion():
             with st.expander("Ver vista previa de datos cruzados (primeras 20 filas)", expanded=True):
                 st.dataframe(df_cruce.head(20), use_container_width=True, height=280)
 
-            prog_subida_per = st.progress(0.0, text="0.0%")
+            prog_subida_per = st.progress(0.0)
             estado_subida_per = st.empty()
 
             if st.button(
@@ -2175,11 +2078,9 @@ def render_visor_interactivo(
                     )
 
     with col_consola:
+        st.caption("🖥 CONSOLA DE REGISTROS")
         consola_slot = st.empty()
-        consola_slot.markdown(
-            _construir_html_consola(st.session_state.consola_logs),
-            unsafe_allow_html=True,
-        )
+        _render_consola_en_slot(consola_slot)
 
         col_b1, col_b2 = st.columns(2, gap="small")
         with col_b1:
@@ -2197,10 +2098,7 @@ def render_visor_interactivo(
 
         if btn_sincronizar_frag:
             log_consola("Iniciando sincronización de sector_hidr en PostgreSQL...", "BD")
-            consola_slot.markdown(
-                _construir_html_consola(st.session_state.consola_logs),
-                unsafe_allow_html=True,
-            )
+            _render_consola_en_slot(consola_slot)
             sincronizar_sector_hidr_en_tabla(df_base, consola_slot=consola_slot)
 
         if btn_limpiar_frag:
@@ -2208,10 +2106,7 @@ def render_visor_interactivo(
             st.session_state.consola_logs = [
                 {"hora": ahora, "nivel": "INFO", "mensaje": "Consola limpiada."}
             ]
-            consola_slot.markdown(
-                _construir_html_consola(st.session_state.consola_logs),
-                unsafe_allow_html=True,
-            )
+            _render_consola_en_slot(consola_slot)
 
     if tipo_seleccion == "punto" and dato_seleccion:
         st.info(
