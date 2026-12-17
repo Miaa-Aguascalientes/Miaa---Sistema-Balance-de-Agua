@@ -910,6 +910,18 @@ def _serie_a_varchar(serie: pd.Series) -> pd.Series:
     return s.astype(object).where(~mask_nulo, None)
 
 
+def _es_valor_nulo_copy(v: object) -> bool:
+    if v is None:
+        return True
+    try:
+        if pd.isna(v):
+            return True
+    except (TypeError, ValueError):
+        pass
+    s = str(v).strip().lower()
+    return s in {"", "nan", "<na>", "none", "null", "nat"}
+
+
 def _df_a_buffer_tsv_copy(
     bloque: pd.DataFrame,
     esquema_campos: dict[str, str],
@@ -919,19 +931,45 @@ def _df_a_buffer_tsv_copy(
         tipo_pg = esquema_campos.get(col, "varchar")
         serie = bloque[col]
         if tipo_pg == "date":
-            s_fmt = serie.apply(lambda d: "\\N" if d is None else d.isoformat())
-        elif tipo_pg in {"int8", "float8"}:
-            s_fmt = serie.apply(lambda v: "\\N" if v is None else str(v))
-        else:
             s_fmt = serie.apply(
-                lambda v: "\\N"
-                if v is None
-                else str(v)
-                .replace("\\", "\\\\")
-                .replace("\t", " ")
-                .replace("\r", " ")
-                .replace("\n", " ")
+                lambda d: "\\N"
+                if _es_valor_nulo_copy(d)
+                else (d.isoformat() if hasattr(d, "isoformat") else str(d))
             )
+        elif tipo_pg == "int8":
+            def _fmt_int(v):
+                if _es_valor_nulo_copy(v):
+                    return "\\N"
+                try:
+                    return str(int(round(float(str(v).replace(",", "").strip()))))
+                except (TypeError, ValueError):
+                    return "\\N"
+
+            s_fmt = serie.apply(_fmt_int)
+        elif tipo_pg == "float8":
+            def _fmt_float(v):
+                if _es_valor_nulo_copy(v):
+                    return "\\N"
+                try:
+                    val = float(str(v).replace(",", "").strip())
+                    return "\\N" if np.isnan(val) or np.isinf(val) else str(val)
+                except (TypeError, ValueError):
+                    return "\\N"
+
+            s_fmt = serie.apply(_fmt_float)
+        else:
+            def _fmt_str(v):
+                if _es_valor_nulo_copy(v):
+                    return "\\N"
+                return (
+                    str(v)
+                    .replace("\\", "\\\\")
+                    .replace("\t", " ")
+                    .replace("\r", " ")
+                    .replace("\n", " ")
+                )
+
+            s_fmt = serie.apply(_fmt_str)
         df_txt[col] = s_fmt
 
     buf = io.StringIO()
