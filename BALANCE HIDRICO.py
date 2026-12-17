@@ -1487,6 +1487,58 @@ def obtener_resumen_periodos_bd(refresh_token: int = 0) -> pd.DataFrame:
     return df[["Periodo", "Registros", "Volumen_m3", "Importe_$"]]
 
 
+def eliminar_periodos_en_bd(periodos_a_eliminar: list[str], consola_slot=None) -> int:
+    if not periodos_a_eliminar:
+        log_consola("No se seleccionó ningún periodo para eliminar.", "WARN")
+        return 0
+
+    t0 = time.perf_counter()
+    destino = f'"{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"'
+    lista_limpia = [str(p).strip() for p in periodos_a_eliminar if str(p).strip()]
+    if not lista_limpia:
+        return 0
+
+    log_consola(
+        f"Eliminando periodos de {destino}: {', '.join(lista_limpia)}...",
+        "BD",
+    )
+    _render_consola_en_slot(consola_slot)
+
+    engine = get_engine()
+    tiene_sin_periodo = any(p.lower() == "sin periodo" for p in lista_limpia)
+    periodos_normales = [p for p in lista_limpia if p.lower() != "sin periodo"]
+
+    eliminadas = 0
+    with engine.begin() as conn:
+        if periodos_normales:
+            res = conn.execute(
+                text(
+                    f'DELETE FROM {destino} WHERE BTRIM("{CAMPO_PERIODO}"::text) = ANY(:periodos);'
+                ),
+                {"periodos": periodos_normales},
+            )
+            eliminadas += int(res.rowcount or 0)
+
+        if tiene_sin_periodo:
+            res_null = conn.execute(
+                text(
+                    f'DELETE FROM {destino} WHERE "{CAMPO_PERIODO}" IS NULL OR BTRIM("{CAMPO_PERIODO}"::text) = \'\';'
+                )
+            )
+            eliminadas += int(res_null.rowcount or 0)
+
+    dt = time.perf_counter() - t0
+    st.session_state["periodos_resumen_refresh"] = (
+        int(st.session_state.get("periodos_resumen_refresh", 0)) + 1
+    )
+    log_consola(
+        f"Eliminación en {destino} finalizada en {dt:.2f}s: {eliminadas:,} fila(s) borradas ({', '.join(lista_limpia)}).",
+        "OK",
+    )
+    _render_consola_en_slot(consola_slot)
+    return eliminadas
+
+
 def limpiar_tarifas_en_bd(consola_slot=None) -> int:
     t0 = time.perf_counter()
     destino = f'"{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"'
@@ -1905,6 +1957,41 @@ def render_pestana_periodos_facturacion():
             ]
             _render_consola_en_slot(consola_periodos_slot)
 
+        with st.container(border=True):
+            st.caption("🗑 ELIMINAR PERIODOS EN BASE DE DATOS")
+            periodos_bd_lista = (
+                df_resumen_periodos["Periodo"].astype(str).tolist()
+                if not df_resumen_periodos.empty
+                else []
+            )
+            periodos_sel_borrar = st.multiselect(
+                "Selecciona periodo(s) a eliminar",
+                options=periodos_bd_lista,
+                default=[],
+                placeholder="Ej. M-01-2026, M-02-2026...",
+                key="ms_periodos_eliminar_bd",
+            )
+            if st.button(
+                "🗑 Eliminar periodo(s) de BD",
+                type="secondary",
+                use_container_width=True,
+                disabled=len(periodos_sel_borrar) == 0,
+                key="btn_eliminar_periodos_bd",
+            ):
+                try:
+                    n_borradas = eliminar_periodos_en_bd(
+                        periodos_a_eliminar=periodos_sel_borrar,
+                        consola_slot=consola_periodos_slot,
+                    )
+                    st.success(
+                        f'Se eliminaron {n_borradas:,} fila(s) de "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}" '
+                        f'({", ".join(periodos_sel_borrar)}).'
+                    )
+                    st.rerun()
+                except Exception as exc:
+                    log_consola(f"Error al eliminar periodos en BD: {exc}", "WARN")
+                    st.error(f"Error al eliminar periodos en PostgreSQL: {exc}")
+
     payload_per = st.session_state.get("periodos_cache_payload")
     if archivo1 is not None and archivo2 is not None and payload_per is not None:
         (
@@ -2306,258 +2393,4 @@ def render_visor_interactivo(
 
                 map_style_url = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
                 color_borde_sector = [0, 119, 182, 220]
-                color_borde_punto = [15, 23, 42, 160]
-
-                layers = []
-
-                if poligonos_con_info:
-                    capa_sectores = pdk.Layer(
-                        "PolygonLayer",
-                        id="capa_sectores",
-                        data=poligonos_con_info,
-                        get_polygon="polygon",
-                        get_fill_color=[0, 119, 182, 12],
-                        get_line_color=color_borde_sector,
-                        line_width_min_pixels=1.5,
-                        stroked=True,
-                        filled=True,
-                        extruded=False,
-                        pickable=True,
-                        auto_highlight=True,
-                        highlight_color=[0, 119, 182, 55],
-                    )
-                    layers.append(capa_sectores)
-
-                if records_con:
-                    capa_con_sector = pdk.Layer(
-                        "ScatterplotLayer",
-                        id="capa_con_sector",
-                        data=records_con,
-                        get_position=["lon", "lat"],
-                        get_fill_color=[0, 200, 100, 210],
-                        get_line_color=color_borde_punto,
-                        get_radius=4,
-                        radius_min_pixels=4,
-                        radius_max_pixels=6,
-                        pickable=True,
-                        auto_highlight=True,
-                        highlight_color=[255, 215, 0, 255],
-                    )
-                    layers.append(capa_con_sector)
-
-                if records_sin:
-                    capa_sin_sector = pdk.Layer(
-                        "ScatterplotLayer",
-                        id="capa_sin_sector",
-                        data=records_sin,
-                        get_position=["lon", "lat"],
-                        get_fill_color=[225, 29, 72, 235],
-                        get_line_color=[255, 255, 255, 235],
-                        get_radius=4,
-                        radius_min_pixels=4,
-                        radius_max_pixels=6,
-                        pickable=True,
-                        auto_highlight=True,
-                        highlight_color=[255, 215, 0, 255],
-                    )
-                    layers.append(capa_sin_sector)
-
-                tooltip = {
-                    "html": (
-                        "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.45;'>"
-                        "<b style='color: #00d4ff;'>cliente:</b> {cliente}<br/>"
-                        "<b style='color: #38bdf8;'>predio_viv:</b> {predio_viv}<br/>"
-                        "<b style='color: #00ff88;'>sector:</b> {sector}<br/>"
-                        "<b style='color: #ffd700;'>usuarios_sector:</b> {usuarios_sector}"
-                        "</div>"
-                    ),
-                    "style": {
-                        "backgroundColor": "#081421",
-                        "color": "#ffffff",
-                        "border": "1px solid #00d4ff",
-                        "borderRadius": "6px",
-                    },
-                }
-
-                deck = pdk.Deck(
-                    layers=layers,
-                    initial_view_state=view_state,
-                    map_style=map_style_url,
-                    tooltip=tooltip,
-                )
-
-                evento_mapa = st.pydeck_chart(
-                    deck,
-                    use_container_width=True,
-                    height=660,
-                    on_select="rerun",
-                    selection_mode="single-object",
-                    key="mapa_usuarios_deck",
-                )
-                tipo_seleccion, dato_seleccion = _extraer_seleccion_mapa(
-                    evento_mapa, records_con, records_sin, poligonos_con_info
-                )
-                if tipo_seleccion == "punto" and dato_seleccion:
-                    log_consola(
-                        f"Punto seleccionado -> cliente: {dato_seleccion.get('cliente')} | sector: {dato_seleccion.get('sector')} | predio_viv: {dato_seleccion.get('predio_viv')}",
-                        "OK",
-                    )
-                elif tipo_seleccion == "poligono" and dato_seleccion:
-                    log_consola(
-                        f"Polígono seleccionado -> sector: {dato_seleccion.get('sector')} | usuarios_sector: {dato_seleccion.get('usuarios_sector')}",
-                        "OK",
-                    )
-
-    with col_consola:
-        st.caption("🖥 CONSOLA DE REGISTROS")
-        consola_slot = st.empty()
-        _render_consola_en_slot(consola_slot)
-
-        col_b1, col_b2 = st.columns(2, gap="small")
-        with col_b1:
-            btn_sincronizar_frag = st.button(
-                "💾 Sincronizar sector_hidr",
-                use_container_width=True,
-                key="btn_sincronizar_consola",
-            )
-        with col_b2:
-            btn_limpiar_frag = st.button(
-                "🧹 Limpiar consola",
-                use_container_width=True,
-                key="btn_limpiar_consola",
-            )
-
-        if btn_sincronizar_frag:
-            log_consola("Iniciando sincronización de sector_hidr en PostgreSQL...", "BD")
-            _render_consola_en_slot(consola_slot)
-            sincronizar_sector_hidr_en_tabla(df_base, consola_slot=consola_slot)
-
-        if btn_limpiar_frag:
-            ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
-            st.session_state.consola_logs = [
-                {"hora": ahora, "nivel": "INFO", "mensaje": "Consola limpiada."}
-            ]
-            _render_consola_en_slot(consola_slot)
-
-    if tipo_seleccion == "punto" and dato_seleccion:
-        st.info(
-            f"**Punto seleccionado:** Cliente `{dato_seleccion.get('cliente')}` | "
-            f"Predio/Viv `{dato_seleccion.get('predio_viv')}` | "
-            f"Sector `{dato_seleccion.get('sector')}` | "
-            f"Coords `({dato_seleccion.get('lon')}, {dato_seleccion.get('lat')})`"
-        )
-    elif tipo_seleccion == "poligono" and dato_seleccion:
-        st.info(
-            f"**Polígono de sector seleccionado:** Sector `{dato_seleccion.get('sector')}` | "
-            f"Usuarios en sector `{dato_seleccion.get('usuarios_sector')}`"
-        )
-
-    df_sin_sec_tabla = df_base[df_base["sector"] == "Sin sector"][
-        ["cliente", "predio_viv", "sector", "lon", "lat"]
-    ]
-    with st.expander(f'Ver clientes "Sin sector" ({len(df_sin_sec_tabla):,})'):
-        if df_sin_sec_tabla.empty:
-            st.info('No hay registros marcados como "Sin sector".')
-        else:
-            st.dataframe(df_sin_sec_tabla, use_container_width=True, height=280)
-            st.download_button(
-                label="Descargar CSV Sin sector",
-                data=df_sin_sec_tabla.to_csv(index=False).encode("utf-8"),
-                file_name="clientes_sin_sector.csv",
-                mime="text/csv",
-            )
-
-
-def _asegurar_datos_mapa_cargados(limite: int | None, opcion_carga: str, forzar_bd: bool):
-    total_bd = obtener_total_usuarios_bd(forzar_bd=forzar_bd)
-    sectores_data = cargar_sectores(forzar_bd=forzar_bd)
-    df_usuarios = cargar_usuarios(
-        limite=limite,
-        forzar_bd=forzar_bd,
-        sectores_data=sectores_data,
-    )
-    st.session_state.mapa_datos_cargados = True
-    log_consola(
-        f"Datos del mapa listos ({opcion_carga}) -> {len(df_usuarios):,} usuarios cargados | {len(sectores_data):,} polígonos | Total BD: {total_bd:,}.",
-        "OK",
-    )
-    return total_bd, sectores_data, df_usuarios
-
-
-# ==============================================================================
-# SECCIÓN 8: Título, Sidebar, pestañas y carga bajo demanda del mapa
-# ==============================================================================
-_init_consola()
-st.title("Mapa de Usuarios y Sectores — MIAA")
-
-if "forzar_bd" not in st.session_state:
-    st.session_state.forzar_bd = False
-if "mapa_datos_cargados" not in st.session_state:
-    st.session_state.mapa_datos_cargados = False
-
-with st.sidebar:
-    st.image(LOGO_MIAA_URL, use_container_width=True)
-    st.divider()
-    st.header("Carga de datos")
-    opcion_carga = st.radio(
-        "Registros a consultar",
-        options=[
-            "Todos los registros (300k+)",
-            "Muestra 150,000",
-            "Muestra 50,000",
-        ],
-        index=0,
-    )
-
-    limites = {
-        "Todos los registros (300k+)": None,
-        "Muestra 150,000": 150_000,
-        "Muestra 50,000": 50_000,
-    }
-
-    btn_recargar = st.button("🔄 Recargar desde PostgreSQL", use_container_width=True)
-
-if btn_recargar:
-    log_consola("Forzando recarga directa desde PostgreSQL y limpiando caché...", "WARN")
-    st.session_state.forzar_bd = True
-    st.session_state.mapa_datos_cargados = True
-    st.cache_data.clear()
-    st.rerun()
-
-tab_padron, tab_periodos, tab_mapa = st.tabs(
-    [
-        "📤 Subir Padrón a PostgreSQL",
-        "📊 Subir Periodos de Facturación",
-        "🗺️ Mapa y Sectores",
-    ]
-)
-
-with tab_padron:
-    render_pestana_subir_padron()
-
-with tab_periodos:
-    render_pestana_periodos_facturacion()
-
-with tab_mapa:
-    if not st.session_state.mapa_datos_cargados:
-        st.info(
-            "La información del mapa y sectores no se carga al inicio para ahorrar recursos. "
-            "Haz clic en el botón de abajo cuando vayas a usar esta pestaña."
-        )
-        if st.button(
-            "🗺️ Cargar información del Mapa y Sectores",
-            type="primary",
-            key="btn_cargar_datos_mapa",
-        ):
-            st.session_state.mapa_datos_cargados = True
-            st.rerun()
-    else:
-        forzar_flag = st.session_state.forzar_bd
-        total_bd, sectores_data, df_usuarios = _asegurar_datos_mapa_cargados(
-            limite=limites[opcion_carga],
-            opcion_carga=opcion_carga,
-            forzar_bd=forzar_flag,
-        )
-        if st.session_state.forzar_bd:
-            st.session_state.forzar_bd = False
-        render_visor_interactivo(df_usuarios, sectores_data, total_bd)
+                color_borde_punto =
