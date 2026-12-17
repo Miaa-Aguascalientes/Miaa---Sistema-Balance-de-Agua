@@ -1391,6 +1391,65 @@ def _clave_orden_periodo(periodo: str) -> tuple[int, int, str]:
     return (9999, 99, s)
 
 
+def _resumir_volumen_e_importe_df(df: pd.DataFrame) -> tuple[float, float, pd.DataFrame]:
+    if df.empty:
+        return 0.0, 0.0, pd.DataFrame(columns=["Periodo", "Registros", "Volumen_m3", "Importe_$"])
+
+    if "Volumen facturado" in df.columns:
+        vol_serie = pd.to_numeric(
+            df["Volumen facturado"].astype(str).str.replace(",", "", regex=False),
+            errors="coerce",
+        ).fillna(0.0)
+    else:
+        vol_serie = pd.Series(0.0, index=df.index)
+
+    if "Importe Serv. Periodo" in df.columns:
+        imp_serie = pd.to_numeric(
+            df["Importe Serv. Periodo"].astype(str).str.replace(",", "", regex=False),
+            errors="coerce",
+        ).fillna(0.0)
+    else:
+        imp_serie = pd.Series(0.0, index=df.index)
+
+    total_vol = float(vol_serie.sum())
+    total_imp = float(imp_serie.sum())
+
+    if CAMPO_PERIODO in df.columns:
+        df_tmp = pd.DataFrame(
+            {
+                "Periodo": df[CAMPO_PERIODO].fillna("Sin periodo").astype(str).str.strip(),
+                "Volumen_m3": vol_serie.to_numpy(dtype=np.float64),
+                "Importe_$": imp_serie.to_numpy(dtype=np.float64),
+            }
+        )
+        df_grp = (
+            df_tmp.groupby("Periodo", as_index=False)
+            .agg(
+                Registros=("Periodo", "count"),
+                Volumen_m3=("Volumen_m3", "sum"),
+                Importe_$=("Importe_$", "sum"),
+            )
+        )
+        orden_idx = sorted(
+            range(len(df_grp)),
+            key=lambda i: _clave_orden_periodo(str(df_grp.iloc[i]["Periodo"])),
+        )
+        df_grp = df_grp.iloc[orden_idx].reset_index(drop=True)
+    else:
+        df_grp = pd.DataFrame(
+            [
+                {
+                    "Periodo": "Total",
+                    "Registros": len(df),
+                    "Volumen_m3": total_vol,
+                    "Importe_$": total_imp,
+                }
+            ]
+        )
+
+    return total_vol, total_imp, df_grp
+
+
 @st.cache_data(ttl=120, show_spinner=False)
 def obtener_resumen_periodos_bd(refresh_token: int = 0) -> pd.DataFrame:
     _ = refresh_token
@@ -1869,6 +1928,29 @@ def render_pestana_periodos_facturacion():
                     "**Periodos detectados en cruce:** "
                     + ", ".join(f"`{p}`" for p in periodos_detectados)
                 )
+
+            total_vol_cruce, total_imp_cruce, df_desglose_cruce = _resumir_volumen_e_importe_df(df_cruce)
+            m_vol, m_imp = st.columns(2)
+            with m_vol:
+                st.metric("Volumen facturado (m³) en cruce", f"{total_vol_cruce:,.2f}")
+            with m_imp:
+                st.metric("Importe Serv. Periodo ($) en cruce", f"${total_imp_cruce:,.2f}")
+
+            if len(df_desglose_cruce) > 1:
+                df_desglose_fmt = pd.DataFrame(
+                    {
+                        "Periodo": df_desglose_cruce["Periodo"],
+                        "Registros": df_desglose_cruce["Registros"].map(lambda v: f"{int(v):,}"),
+                        "Volumen facturado (m³)": df_desglose_cruce["Volumen_m3"].map(
+                            lambda v: f"{float(v):,.2f}"
+                        ),
+                        "Importe Serv. Periodo ($)": df_desglose_cruce["Importe_$"].map(
+                            lambda v: f"${float(v):,.2f}"
+                        ),
+                    }
+                )
+                st.dataframe(df_desglose_fmt, use_container_width=True, hide_index=True)
+
             st.caption(
                 f"Campos tomados CSV 1: {', '.join(cols1)}  |  "
                 f"Campos tomados CSV 2: {', '.join(cols2)}"
