@@ -134,7 +134,7 @@ PERIODOS_ESQUEMA_CAMPOS: dict[str, str] = {
     "Técnica de consumo": "varchar",
     "LectActual": "int8",
     "LecAnterior": "int8",
-    "Volumen facturado": "int8",
+    "Volumen facturado": "float8",
     "Caso29UniFactsMasUno": "int8",
     "Tarifa": "varchar",
     "Categoría": "varchar",
