@@ -917,8 +917,7 @@ def _limpiar_tarifa(serie: pd.Series) -> pd.Series:
     def _limpiar_valor(val: object) -> object:
         if val is None:
             return None
-        txt = re.sub(r"\([^)]*\)", " ", str(val))
-        txt = " ".join(txt.split()).strip()
+        txt = re.sub(r"\([^)]*\)", "", str(val)).strip()
         return txt if txt else None
 
     return s_base.map(_limpiar_valor).astype(object)
@@ -1376,10 +1375,9 @@ def render_pestana_subir_padron():
 
 # ==============================================================================
 # SECCIÓN 6D: Pestaña "Subir Periodos de Facturación" ("Usuarios"."Periodos_facturacion")
-# Lee dos archivos CSV, extrae los campos coincidentes (incluyendo alias como
-# "Lec Actual" -> "LectActual" y "Lec Anterior" -> "LecAnterior"), limpia
-# paréntesis en "Tarifa" (nuevos y ya guardados en BD), los cruza por
-# ["Predio", "Periodo"] (o "Predio") y sube el resultado en bloque con COPY.
+# Prioriza el reporte de volumen facturado (principal) para todos los campos que
+# contenga (incluyendo "Volumen facturado") y usa el reporte de estado de cuenta
+# (complemento) únicamente para completar campos faltantes o nulos.
 # ==============================================================================
 def _clave_orden_periodo(periodo: str) -> tuple[int, int, str]:
     s = str(periodo or "").strip()
@@ -1389,6 +1387,33 @@ def _clave_orden_periodo(periodo: str) -> tuple[int, int, str]:
         anio = int(m.group(2))
         return (anio, mes, s)
     return (9999, 99, s)
+
+
+def _detectar_tipo_reporte_csv(raw_bytes: bytes, filename: str) -> str:
+    nombre_l = (filename or "").lower()
+    if any(k in nombre_l for k in ("estado de cuenta", "edo de cuenta", "edo_cuenta", "estado_cuenta")):
+        return "estado_cuenta"
+    if any(k in nombre_l for k in ("volumen facturado", "facturacion", "facturación", "vol_fact")):
+        return "facturacion"
+
+    try:
+        sep, encoding = _detectar_separador_y_encoding_csv(raw_bytes)
+        df_head = pd.read_csv(
+            io.BytesIO(raw_bytes),
+            sep=sep,
+            encoding=encoding,
+            dtype=str,
+            nrows=5,
+            low_memory=False,
+        )
+        cols_norm = {_normalizar_nombre_col(c) for c in df_head.columns}
+        if "volumen facturado" in cols_norm or "caso29unifactsmasuno" in cols_norm:
+            return "facturacion"
+        if any(k in cols_norm for k in ("saldo facturacion", "adeudo anterior", "saldo a cuenta")):
+            return "estado_cuenta"
+    except Exception:
+        pass
+    return "facturacion"
 
 
 def _resumir_volumen_e_importe_df(df: pd.DataFrame) -> tuple[float, float, pd.DataFrame]:
@@ -1550,7 +1575,7 @@ def limpiar_tarifas_en_bd(consola_slot=None) -> int:
         f"""
         UPDATE {destino}
         SET "Tarifa" = NULLIF(
-            BTRIM(REGEXP_REPLACE(REGEXP_REPLACE("Tarifa", '\\([^)]*\\)', ' ', 'g'), '\\s+', ' ', 'g')),
+            BTRIM(REGEXP_REPLACE("Tarifa", '\\([^)]*\\)', '', 'g')),
             ''
         )
         WHERE "Tarifa" IS NOT NULL
@@ -1610,12 +1635,14 @@ def _extraer_campos_coincidentes_periodos(df_raw: pd.DataFrame) -> tuple[pd.Data
 def _cruzar_dos_csv_periodos(
     raw1: bytes,
     name1: str,
+    tipo1: str,
     raw2: bytes,
     name2: str,
+    tipo2: str,
     progreso_bar=None,
     estado_txt=None,
     consola_slot=None,
-) -> tuple[pd.DataFrame, list[str], list[str], list[str], str, str, int, int, list[str]]:
+) -> tuple[pd.DataFrame, list[str], list[str], list[str], str, str, int, int, list[str], str]:
     t0 = time.perf_counter()
     df1_raw, motor1 = _leer_csv_con_progreso(
         raw1,
@@ -1637,39 +1664,47 @@ def _cruzar_dos_csv_periodos(
     _actualizar_progreso(
         progreso_bar, estado_txt, 0.82, "Extrayendo campos coincidentes y cruzando registros..."
     )
-    df1, cols1 = _extraer_campos_coincidentes_periodos(df1_raw)
-    df2, cols2 = _extraer_campos_coincidentes_periodos(df2_raw)
+    df1_ext, cols1 = _extraer_campos_coincidentes_periodos(df1_raw)
+    df2_ext, cols2 = _extraer_campos_coincidentes_periodos(df2_raw)
 
-    if CAMPO_PREDIO not in df1.columns:
+    if CAMPO_PREDIO not in df1_ext.columns:
         raise ValueError(f"El Archivo 1 ('{name1}') no contiene la columna '{CAMPO_PREDIO}'.")
-    if CAMPO_PREDIO not in df2.columns:
+    if CAMPO_PREDIO not in df2_ext.columns:
         raise ValueError(f"El Archivo 2 ('{name2}') no contiene la columna '{CAMPO_PREDIO}'.")
 
-    tiene_per1 = CAMPO_PERIODO in df1.columns and df1[CAMPO_PERIODO].notna().any()
-    tiene_per2 = CAMPO_PERIODO in df2.columns and df2[CAMPO_PERIODO].notna().any()
+    if tipo1 == "facturacion" and tipo2 != "facturacion":
+        df_fact, cols_fact, name_fact = df1_ext, cols1, name1
+        df_edo, cols_edo, name_edo = df2_ext, cols2, name2
+    elif tipo2 == "facturacion" and tipo1 != "facturacion":
+        df_fact, cols_fact, name_fact = df2_ext, cols2, name2
+        df_edo, cols_edo, name_edo = df1_ext, cols1, name1
+    else:
+        if "Volumen facturado" not in df1_ext.columns and "Volumen facturado" in df2_ext.columns:
+            df_fact, cols_fact, name_fact = df2_ext, cols2, name2
+            df_edo, cols_edo, name_edo = df1_ext, cols1, name1
+        else:
+            df_fact, cols_fact, name_fact = df1_ext, cols1, name1
+            df_edo, cols_edo, name_edo = df2_ext, cols2, name2
 
-    if tiene_per1 and tiene_per2:
+    tiene_per_fact = CAMPO_PERIODO in df_fact.columns and df_fact[CAMPO_PERIODO].notna().any()
+    tiene_per_edo = CAMPO_PERIODO in df_edo.columns and df_edo[CAMPO_PERIODO].notna().any()
+
+    if tiene_per_fact and tiene_per_edo:
         llaves_cruce = [CAMPO_PREDIO, CAMPO_PERIODO]
-        df1 = df1.dropna(subset=[CAMPO_PERIODO]).drop_duplicates(subset=llaves_cruce, keep="first")
-        df2 = df2.dropna(subset=[CAMPO_PERIODO]).drop_duplicates(subset=llaves_cruce, keep="first")
-        df_merge = pd.merge(
-            df1,
-            df2,
-            on=llaves_cruce,
-            how="outer",
-            suffixes=("__a1", "__a2"),
-        )
+        df_fact_u = df_fact.dropna(subset=[CAMPO_PERIODO]).drop_duplicates(subset=llaves_cruce, keep="first")
+        df_edo_u = df_edo.dropna(subset=[CAMPO_PERIODO]).drop_duplicates(subset=llaves_cruce, keep="first")
     else:
         llaves_cruce = [CAMPO_PREDIO]
-        df1 = df1.drop_duplicates(subset=llaves_cruce, keep="first")
-        df2 = df2.drop_duplicates(subset=llaves_cruce, keep="first")
-        df_merge = pd.merge(
-            df1,
-            df2,
-            on=llaves_cruce,
-            how="outer",
-            suffixes=("__a1", "__a2"),
-        )
+        df_fact_u = df_fact.drop_duplicates(subset=llaves_cruce, keep="first")
+        df_edo_u = df_edo.drop_duplicates(subset=llaves_cruce, keep="first")
+
+    df_merge = pd.merge(
+        df_fact_u,
+        df_edo_u,
+        on=llaves_cruce,
+        how="left",
+        suffixes=("__fact", "__edo"),
+    )
 
     columnas_finales: list[str] = []
     columnas_faltantes: list[str] = []
@@ -1679,18 +1714,18 @@ def _cruzar_dos_csv_periodos(
         if campo_pg in df_merge.columns:
             data_final[campo_pg] = df_merge[campo_pg]
             columnas_finales.append(campo_pg)
-        elif f"{campo_pg}__a1" in df_merge.columns or f"{campo_pg}__a2" in df_merge.columns:
-            s1 = (
-                df_merge[f"{campo_pg}__a1"]
-                if f"{campo_pg}__a1" in df_merge.columns
-                else pd.Series([None] * len(df_merge))
+        elif f"{campo_pg}__fact" in df_merge.columns or f"{campo_pg}__edo" in df_merge.columns:
+            s_fact = (
+                df_merge[f"{campo_pg}__fact"]
+                if f"{campo_pg}__fact" in df_merge.columns
+                else pd.Series([None] * len(df_merge), index=df_merge.index, dtype=object)
             )
-            s2 = (
-                df_merge[f"{campo_pg}__a2"]
-                if f"{campo_pg}__a2" in df_merge.columns
-                else pd.Series([None] * len(df_merge))
+            s_edo = (
+                df_merge[f"{campo_pg}__edo"]
+                if f"{campo_pg}__edo" in df_merge.columns
+                else pd.Series([None] * len(df_merge), index=df_merge.index, dtype=object)
             )
-            data_final[campo_pg] = s1.combine_first(s2)
+            data_final[campo_pg] = s_fact.combine_first(s_edo)
             columnas_finales.append(campo_pg)
         else:
             columnas_faltantes.append(campo_pg)
@@ -1714,10 +1749,11 @@ def _cruzar_dos_csv_periodos(
         f"Cruce completado en {dt:.2f}s: {len(df_final):,} registros x {len(columnas_finales)} columnas.",
     )
 
+    resumen_fuente = f"Principal (Facturación): '{name_fact}' | Complemento (Estado de cuenta): '{name_edo}'"
     log_consola(
-        f"Cruce Periodos_facturacion listo en {dt:.2f}s por {llaves_cruce}: "
-        f"CSV 1 ({len(df1):,}, {len(cols1)} cols) + CSV 2 ({len(df2):,}, {len(cols2)} cols) -> "
-        f"{len(df_final):,} filas | Periodos: {', '.join(periodos_detectados) if periodos_detectados else 'N/D'}.",
+        f"Cruce Periodos_facturacion listo en {dt:.2f}s por {llaves_cruce} | {resumen_fuente} "
+        f"({len(df_fact_u):,} fact, {len(df_edo_u):,} edo) -> {len(df_final):,} filas | "
+        f"Periodos: {', '.join(periodos_detectados) if periodos_detectados else 'N/D'}.",
         "OK",
     )
     _render_consola_en_slot(consola_slot)
@@ -1729,9 +1765,10 @@ def _cruzar_dos_csv_periodos(
         columnas_faltantes,
         motor1,
         motor2,
-        len(df1),
-        len(df2),
+        len(df1_ext),
+        len(df2_ext),
         periodos_detectados,
+        resumen_fuente,
     )
 
 
@@ -1849,6 +1886,8 @@ def render_pestana_periodos_facturacion():
     consola_periodos_slot = None
     tam_lote_per = 25_000
     modo_escritura = "acumular"
+    tipo1 = "facturacion"
+    tipo2 = "estado_cuenta"
 
     with col_izq:
         with st.container(border=True):
@@ -1859,12 +1898,39 @@ def render_pestana_periodos_facturacion():
                     type=["csv"],
                     key="uploader_periodos_csv_1",
                 )
+                if archivo1 is not None:
+                    det1 = _detectar_tipo_reporte_csv(archivo1.getvalue(), archivo1.name)
+                    idx1 = 0 if det1 == "facturacion" else 1
+                    rol1_label = st.selectbox(
+                        "Tipo de reporte (CSV 1)",
+                        options=[
+                            "Reporte de volumen facturado (principal)",
+                            "Reporte de estado de cuenta (complemento)",
+                        ],
+                        index=idx1,
+                        key="rol_periodos_csv_1",
+                    )
+                    tipo1 = "facturacion" if rol1_label.startswith("Reporte de volumen") else "estado_cuenta"
+
             with c_up2:
                 archivo2 = st.file_uploader(
                     "Archivo CSV 2 (.csv)",
                     type=["csv"],
                     key="uploader_periodos_csv_2",
                 )
+                if archivo2 is not None:
+                    det2 = _detectar_tipo_reporte_csv(archivo2.getvalue(), archivo2.name)
+                    idx2 = 1 if (archivo1 is not None and tipo1 == "facturacion") else (0 if det2 == "facturacion" else 1)
+                    rol2_label = st.selectbox(
+                        "Tipo de reporte (CSV 2)",
+                        options=[
+                            "Reporte de volumen facturado (principal)",
+                            "Reporte de estado de cuenta (complemento)",
+                        ],
+                        index=idx2,
+                        key="rol_periodos_csv_2",
+                    )
+                    tipo2 = "facturacion" if rol2_label.startswith("Reporte de volumen") else "estado_cuenta"
 
             c_opt1, c_opt2 = st.columns(2, gap="medium")
             with c_opt1:
@@ -1916,7 +1982,7 @@ def render_pestana_periodos_facturacion():
                 raw2 = archivo2.getvalue()
                 h1 = _hash_bytes_archivo(raw1)
                 h2 = _hash_bytes_archivo(raw2)
-                cache_key = f"{h1}||{h2}"
+                cache_key = f"{h1}||{h2}||{tipo1}||{tipo2}"
 
                 if st.session_state.get("periodos_cache_key") != cache_key:
                     st.session_state.pop("periodos_cache_payload", None)
@@ -1935,8 +2001,10 @@ def render_pestana_periodos_facturacion():
                         payload = _cruzar_dos_csv_periodos(
                             raw1=raw1,
                             name1=archivo1.name,
+                            tipo1=tipo1,
                             raw2=raw2,
                             name2=archivo2.name,
+                            tipo2=tipo2,
                             progreso_bar=prog_cruce,
                             estado_txt=estado_cruce,
                             consola_slot=None,
@@ -2004,6 +2072,7 @@ def render_pestana_periodos_facturacion():
             n1,
             n2,
             periodos_detectados,
+            resumen_fuente,
         ) = payload_per
         with col_izq:
             st.write(
@@ -2011,6 +2080,7 @@ def render_pestana_periodos_facturacion():
                 f"**CSV 2:** `{len(cols2)}` campos (`{n2:,}` filas, `{motor2}`) | "
                 f"**Resultado cruzado:** `{len(df_cruce):,}` registros x `{len(df_cruce.columns)}` columnas"
             )
+            st.caption(resumen_fuente)
             if periodos_detectados:
                 st.write(
                     "**Periodos detectados en cruce:** "
@@ -2393,4 +2463,258 @@ def render_visor_interactivo(
 
                 map_style_url = "https://basemaps.cartocdn.com/gl/positron-gl-style/style.json"
                 color_borde_sector = [0, 119, 182, 220]
-                color_borde_punto =
+                color_borde_punto = [15, 23, 42, 160]
+
+                layers = []
+
+                if poligonos_con_info:
+                    capa_sectores = pdk.Layer(
+                        "PolygonLayer",
+                        id="capa_sectores",
+                        data=poligonos_con_info,
+                        get_polygon="polygon",
+                        get_fill_color=[0, 119, 182, 12],
+                        get_line_color=color_borde_sector,
+                        line_width_min_pixels=1.5,
+                        stroked=True,
+                        filled=True,
+                        extruded=False,
+                        pickable=True,
+                        auto_highlight=True,
+                        highlight_color=[0, 119, 182, 55],
+                    )
+                    layers.append(capa_sectores)
+
+                if records_con:
+                    capa_con_sector = pdk.Layer(
+                        "ScatterplotLayer",
+                        id="capa_con_sector",
+                        data=records_con,
+                        get_position=["lon", "lat"],
+                        get_fill_color=[0, 200, 100, 210],
+                        get_line_color=color_borde_punto,
+                        get_radius=4,
+                        radius_min_pixels=4,
+                        radius_max_pixels=6,
+                        pickable=True,
+                        auto_highlight=True,
+                        highlight_color=[255, 215, 0, 255],
+                    )
+                    layers.append(capa_con_sector)
+
+                if records_sin:
+                    capa_sin_sector = pdk.Layer(
+                        "ScatterplotLayer",
+                        id="capa_sin_sector",
+                        data=records_sin,
+                        get_position=["lon", "lat"],
+                        get_fill_color=[225, 29, 72, 235],
+                        get_line_color=[255, 255, 255, 235],
+                        get_radius=4,
+                        radius_min_pixels=4,
+                        radius_max_pixels=6,
+                        pickable=True,
+                        auto_highlight=True,
+                        highlight_color=[255, 215, 0, 255],
+                    )
+                    layers.append(capa_sin_sector)
+
+                tooltip = {
+                    "html": (
+                        "<div style='font-family: Segoe UI, sans-serif; padding: 6px; line-height: 1.45;'>"
+                        "<b style='color: #00d4ff;'>cliente:</b> {cliente}<br/>"
+                        "<b style='color: #38bdf8;'>predio_viv:</b> {predio_viv}<br/>"
+                        "<b style='color: #00ff88;'>sector:</b> {sector}<br/>"
+                        "<b style='color: #ffd700;'>usuarios_sector:</b> {usuarios_sector}"
+                        "</div>"
+                    ),
+                    "style": {
+                        "backgroundColor": "#081421",
+                        "color": "#ffffff",
+                        "border": "1px solid #00d4ff",
+                        "borderRadius": "6px",
+                    },
+                }
+
+                deck = pdk.Deck(
+                    layers=layers,
+                    initial_view_state=view_state,
+                    map_style=map_style_url,
+                    tooltip=tooltip,
+                )
+
+                evento_mapa = st.pydeck_chart(
+                    deck,
+                    use_container_width=True,
+                    height=660,
+                    on_select="rerun",
+                    selection_mode="single-object",
+                    key="mapa_usuarios_deck",
+                )
+                tipo_seleccion, dato_seleccion = _extraer_seleccion_mapa(
+                    evento_mapa, records_con, records_sin, poligonos_con_info
+                )
+                if tipo_seleccion == "punto" and dato_seleccion:
+                    log_consola(
+                        f"Punto seleccionado -> cliente: {dato_seleccion.get('cliente')} | sector: {dato_seleccion.get('sector')} | predio_viv: {dato_seleccion.get('predio_viv')}",
+                        "OK",
+                    )
+                elif tipo_seleccion == "poligono" and dato_seleccion:
+                    log_consola(
+                        f"Polígono seleccionado -> sector: {dato_seleccion.get('sector')} | usuarios_sector: {dato_seleccion.get('usuarios_sector')}",
+                        "OK",
+                    )
+
+    with col_consola:
+        st.caption("🖥 CONSOLA DE REGISTROS")
+        consola_slot = st.empty()
+        _render_consola_en_slot(consola_slot)
+
+        col_b1, col_b2 = st.columns(2, gap="small")
+        with col_b1:
+            btn_sincronizar_frag = st.button(
+                "💾 Sincronizar sector_hidr",
+                use_container_width=True,
+                key="btn_sincronizar_consola",
+            )
+        with col_b2:
+            btn_limpiar_frag = st.button(
+                "🧹 Limpiar consola",
+                use_container_width=True,
+                key="btn_limpiar_consola",
+            )
+
+        if btn_sincronizar_frag:
+            log_consola("Iniciando sincronización de sector_hidr en PostgreSQL...", "BD")
+            _render_consola_en_slot(consola_slot)
+            sincronizar_sector_hidr_en_tabla(df_base, consola_slot=consola_slot)
+
+        if btn_limpiar_frag:
+            ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
+            st.session_state.consola_logs = [
+                {"hora": ahora, "nivel": "INFO", "mensaje": "Consola limpiada."}
+            ]
+            _render_consola_en_slot(consola_slot)
+
+    if tipo_seleccion == "punto" and dato_seleccion:
+        st.info(
+            f"**Punto seleccionado:** Cliente `{dato_seleccion.get('cliente')}` | "
+            f"Predio/Viv `{dato_seleccion.get('predio_viv')}` | "
+            f"Sector `{dato_seleccion.get('sector')}` | "
+            f"Coords `({dato_seleccion.get('lon')}, {dato_seleccion.get('lat')})`"
+        )
+    elif tipo_seleccion == "poligono" and dato_seleccion:
+        st.info(
+            f"**Polígono de sector seleccionado:** Sector `{dato_seleccion.get('sector')}` | "
+            f"Usuarios en sector `{dato_seleccion.get('usuarios_sector')}`"
+        )
+
+    df_sin_sec_tabla = df_base[df_base["sector"] == "Sin sector"][
+        ["cliente", "predio_viv", "sector", "lon", "lat"]
+    ]
+    with st.expander(f'Ver clientes "Sin sector" ({len(df_sin_sec_tabla):,})'):
+        if df_sin_sec_tabla.empty:
+            st.info('No hay registros marcados como "Sin sector".')
+        else:
+            st.dataframe(df_sin_sec_tabla, use_container_width=True, height=280)
+            st.download_button(
+                label="Descargar CSV Sin sector",
+                data=df_sin_sec_tabla.to_csv(index=False).encode("utf-8"),
+                file_name="clientes_sin_sector.csv",
+                mime="text/csv",
+            )
+
+
+def _asegurar_datos_mapa_cargados(limite: int | None, opcion_carga: str, forzar_bd: bool):
+    total_bd = obtener_total_usuarios_bd(forzar_bd=forzar_bd)
+    sectores_data = cargar_sectores(forzar_bd=forzar_bd)
+    df_usuarios = cargar_usuarios(
+        limite=limite,
+        forzar_bd=forzar_bd,
+        sectores_data=sectores_data,
+    )
+    st.session_state.mapa_datos_cargados = True
+    log_consola(
+        f"Datos del mapa listos ({opcion_carga}) -> {len(df_usuarios):,} usuarios cargados | {len(sectores_data):,} polígonos | Total BD: {total_bd:,}.",
+        "OK",
+    )
+    return total_bd, sectores_data, df_usuarios
+
+
+# ==============================================================================
+# SECCIÓN 8: Título, Sidebar, pestañas y carga bajo demanda del mapa
+# ==============================================================================
+_init_consola()
+st.title("Mapa de Usuarios y Sectores — MIAA")
+
+if "forzar_bd" not in st.session_state:
+    st.session_state.forzar_bd = False
+if "mapa_datos_cargados" not in st.session_state:
+    st.session_state.mapa_datos_cargados = False
+
+with st.sidebar:
+    st.image(LOGO_MIAA_URL, use_container_width=True)
+    st.divider()
+    st.header("Carga de datos")
+    opcion_carga = st.radio(
+        "Registros a consultar",
+        options=[
+            "Todos los registros (300k+)",
+            "Muestra 150,000",
+            "Muestra 50,000",
+        ],
+        index=0,
+    )
+
+    limites = {
+        "Todos los registros (300k+)": None,
+        "Muestra 150,000": 150_000,
+        "Muestra 50,000": 50_000,
+    }
+
+    btn_recargar = st.button("🔄 Recargar desde PostgreSQL", use_container_width=True)
+
+if btn_recargar:
+    log_consola("Forzando recarga directa desde PostgreSQL y limpiando caché...", "WARN")
+    st.session_state.forzar_bd = True
+    st.session_state.mapa_datos_cargados = True
+    st.cache_data.clear()
+    st.rerun()
+
+tab_padron, tab_periodos, tab_mapa = st.tabs(
+    [
+        "📤 Subir Padrón a PostgreSQL",
+        "📊 Subir Periodos de Facturación",
+        "🗺️ Mapa y Sectores",
+    ]
+)
+
+with tab_padron:
+    render_pestana_subir_padron()
+
+with tab_periodos:
+    render_pestana_periodos_facturacion()
+
+with tab_mapa:
+    if not st.session_state.mapa_datos_cargados:
+        st.info(
+            "La información del mapa y sectores no se carga al inicio para ahorrar recursos. "
+            "Haz clic en el botón de abajo cuando vayas a usar esta pestaña."
+        )
+        if st.button(
+            "🗺️ Cargar información del Mapa y Sectores",
+            type="primary",
+            key="btn_cargar_datos_mapa",
+        ):
+            st.session_state.mapa_datos_cargados = True
+            st.rerun()
+    else:
+        forzar_flag = st.session_state.forzar_bd
+        total_bd, sectores_data, df_usuarios = _asegurar_datos_mapa_cargados(
+            limite=limites[opcion_carga],
+            opcion_carga=opcion_carga,
+            forzar_bd=forzar_flag,
+        )
+        if st.session_state.forzar_bd:
+            st.session_state.forzar_bd = False
+        render_visor_interactivo(df_usuarios, sectores_data, total_bd)
