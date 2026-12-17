@@ -950,17 +950,7 @@ def _obtener_padron_con_progreso(
     estado_txt,
     consola_slot=None,
 ) -> tuple[pd.DataFrame, list[str], list[str], str, int]:
-    cache_key = f"{file_hash}::{hoja}"
-    if st.session_state.get("padron_cache_key") == cache_key and "padron_cache_payload" in st.session_state:
-        df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw = st.session_state.padron_cache_payload
-        _actualizar_progreso(
-            progreso_bar,
-            estado_txt,
-            1.0,
-            f"Listo en memoria: {len(df_prep):,} filas x {len(cols_ok)} columnas ({motor_usado}).",
-        )
-        return df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw
-
+    _ = file_hash
     t0 = time.perf_counter()
     _actualizar_progreso(
         progreso_bar,
@@ -990,15 +980,6 @@ def _obtener_padron_con_progreso(
         estado_txt,
         1.0,
         f"Lectura y normalización completadas en {dt:.2f}s ({len(df_prep):,} filas x {len(cols_ok)} columnas).",
-    )
-
-    st.session_state.padron_cache_key = cache_key
-    st.session_state.padron_cache_payload = (
-        df_prep,
-        cols_ok,
-        cols_faltantes,
-        motor_usado,
-        filas_raw,
     )
 
     log_consola(
@@ -1199,14 +1180,8 @@ def render_pestana_subir_padron():
 
     col_izq, col_der = st.columns([2.2, 1], gap="medium")
     consola_padron_slot = None
-    df_prep = None
-    cols_ok = []
-    cols_faltantes = []
-    motor_usado = ""
-    filas_raw = 0
-    hoja_sel = ""
-    archivo_excel = None
     tam_lote = 25_000
+    hoja_sel = ""
 
     with col_izq:
         with st.container(border=True):
@@ -1223,7 +1198,10 @@ def render_pestana_subir_padron():
                 key="tam_lote_padron",
             )
 
-            if archivo_excel is not None:
+            if archivo_excel is None:
+                st.session_state.pop("padron_cache_key", None)
+                st.session_state.pop("padron_cache_payload", None)
+            else:
                 raw_bytes = archivo_excel.getvalue()
                 file_hash = _hash_bytes_archivo(raw_bytes)
                 try:
@@ -1239,13 +1217,23 @@ def render_pestana_subir_padron():
                         index=0,
                         key="hoja_excel_padron",
                     )
+                    cache_key = f"{file_hash}::{hoja_sel}"
 
-                    progreso_lectura = st.progress(0.0, text="0.0%")
-                    estado_lectura = st.empty()
+                    if st.session_state.get("padron_cache_key") != cache_key:
+                        st.session_state.pop("padron_cache_payload", None)
 
-                    try:
-                        df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw = (
-                            _obtener_padron_con_progreso(
+                    leer_click = st.button(
+                        "📖 Leer y preparar hoja seleccionada",
+                        type="secondary",
+                        use_container_width=True,
+                        key="btn_leer_hoja_padron",
+                    )
+
+                    if leer_click:
+                        progreso_lectura = st.progress(0.0, text="0.0%")
+                        estado_lectura = st.empty()
+                        try:
+                            payload = _obtener_padron_con_progreso(
                                 file_hash=file_hash,
                                 filename=archivo_excel.name,
                                 hoja=hoja_sel,
@@ -1254,10 +1242,10 @@ def render_pestana_subir_padron():
                                 estado_txt=estado_lectura,
                                 consola_slot=None,
                             )
-                        )
-                    except Exception as exc:
-                        st.error(f"Error al leer el archivo Excel: {exc}")
-                        df_prep = None
+                            st.session_state.padron_cache_key = cache_key
+                            st.session_state.padron_cache_payload = payload
+                        except Exception as exc:
+                            st.error(f"Error al leer el archivo Excel: {exc}")
 
     with col_der:
         consola_padron_slot = st.empty()
@@ -1275,7 +1263,9 @@ def render_pestana_subir_padron():
                 unsafe_allow_html=True,
             )
 
-    if archivo_excel is not None and df_prep is not None:
+    payload_guardado = st.session_state.get("padron_cache_payload")
+    if archivo_excel is not None and payload_guardado is not None:
+        df_prep, cols_ok, cols_faltantes, motor_usado, filas_raw = payload_guardado
         with col_izq:
             st.write(
                 f"**Archivo:** `{archivo_excel.name}` | **Motor:** `{motor_usado}` | "
