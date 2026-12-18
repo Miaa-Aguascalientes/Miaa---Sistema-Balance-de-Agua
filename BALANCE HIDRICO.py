@@ -2914,25 +2914,31 @@ def render_pestana_balance_hidrico():
                 st.warning("No se encontraron filas en BD para los periodos seleccionados.")
                 return
 
+            conteos_originales = (
+                df_bd.groupby(CAMPO_PERIODO).size().to_dict()
+                if CAMPO_PERIODO in df_bd.columns
+                else {}
+            )
+
             filtros_resumen: list[str] = []
             if aplicar_filtros:
                 mask = pd.Series(True, index=df_bd.index)
                 if sel_marca:
                     s_m = df_bd["Medidor marca"].fillna("").astype(str).str.strip()
                     mask &= s_m.isin(sel_marca)
-                    filtros_resumen.append(f"Medidor marca={sel_marca}")
+                    filtros_resumen.append(f"Medidor marca: {', '.join(sel_marca)}")
                 if sel_colonia:
                     s_c = df_bd["Colonia"].fillna("").astype(str).str.strip()
                     mask &= s_c.isin(sel_colonia)
-                    filtros_resumen.append(f"Colonia={sel_colonia}")
+                    filtros_resumen.append(f"Colonia: {', '.join(sel_colonia)}")
                 if sel_uso:
                     s_u = _wb_extraer_uso_serie(df_bd)
                     mask &= s_u.isin(sel_uso)
-                    filtros_resumen.append(f"Uso={sel_uso}")
+                    filtros_resumen.append(f"Uso: {', '.join(sel_uso)}")
                 if sel_nivel:
                     s_n = _wb_extraer_nivel_serie(df_bd)
                     mask &= s_n.isin(sel_nivel)
-                    filtros_resumen.append(f"Nivel={sel_nivel}")
+                    filtros_resumen.append(f"Nivel: {', '.join(sel_nivel)}")
                 if filtrar_listado and ids_listado:
                     s_id = df_bd[col_id_listado].fillna("").astype(str).str.strip()
                     mask &= s_id.isin(ids_listado)
@@ -2942,6 +2948,21 @@ def render_pestana_balance_hidrico():
             if df_bd.empty:
                 st.warning("Ningún registro cumplió los filtros seleccionados.")
                 return
+
+            conteos_seleccionados = (
+                df_bd.groupby(CAMPO_PERIODO).size().to_dict()
+                if CAMPO_PERIODO in df_bd.columns
+                else {}
+            )
+
+            filas_conteo_filtro = [
+                {
+                    "Periodo": per,
+                    "Filas A originales": int(conteos_originales.get(per, 0)),
+                    "Filas A seleccionadas": int(conteos_seleccionados.get(per, 0)),
+                }
+                for per in periodos_ordenados
+            ]
 
             filas_wb = []
             stats_por_periodo = {}
@@ -2976,7 +2997,8 @@ def render_pestana_balance_hidrico():
             st.session_state["wb_pg_params_usados"] = {
                 "error_pct": float(avg_meter_error_pct),
                 "consumptions": cons_map,
-                "filtros_texto": " · ".join(filtros_resumen) if filtros_resumen else "Cálculo sin filtros",
+                "filtros_texto": " | ".join(filtros_resumen) if filtros_resumen else "Cálculo sin filtros",
+                "filas_filtro": filas_conteo_filtro,
             }
             prog_wb.progress(1.0)
             estado_wb.text(f"Periodos procesados: {len(df_wb_consolidado)} de {total_p}")
@@ -3031,7 +3053,15 @@ def render_pestana_balance_hidrico():
 
     params_usados = st.session_state.get("wb_pg_params_usados") or {}
     with st.expander("Parámetros utilizados", expanded=False):
-        st.caption(params_usados.get("filtros_texto", "Cálculo sin filtros"))
+        filas_filtro = params_usados.get("filas_filtro") or []
+        if filas_filtro:
+            st.markdown("#### Filtros aplicados")
+            st.caption(params_usados.get("filtros_texto", "Cálculo sin filtros"))
+            df_filas_filtro = pd.DataFrame(filas_filtro)
+            st.dataframe(df_filas_filtro, use_container_width=True, hide_index=True)
+        else:
+            st.caption(params_usados.get("filtros_texto", "Cálculo sin filtros"))
+
         st.markdown(f"**Error promedio del medidor:** {float(params_usados.get('error_pct', -11.0)):.2f} %")
         cons_dict = params_usados.get("consumptions") or WB_DEFAULT_AVG_CONSUMPTIONS
         df_params = pd.DataFrame(
