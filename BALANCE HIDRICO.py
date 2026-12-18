@@ -235,9 +235,16 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
+# ========= estilos y colores de la pagina =============================================
+
 st.markdown(
     """
     <style>
+    :root {
+        --miaa-blue: #0077ff;
+        --miaa-blue-hover: #0062d6;
+        --miaa-blue-soft: #e6f2ff;
+    }
     .stApp {
         background-color: #f4f7fb;
         color: #0f172a;
@@ -251,6 +258,57 @@ st.markdown(
         color: #005b96 !important;
         font-family: 'Segoe UI', sans-serif;
     }
+
+    /* Botones primarios (incluye ▶ Calculadora) */
+    [data-testid="stBaseButton-primary"],
+    div.stButton > button[kind="primary"],
+    div.stDownloadButton > button[kind="primary"],
+    button[kind="primary"] {
+        background-color: var(--miaa-blue) !important;
+        border-color: var(--miaa-blue) !important;
+        color: #ffffff !important;
+    }
+    [data-testid="stBaseButton-primary"]:hover,
+    div.stButton > button[kind="primary"]:hover,
+    div.stDownloadButton > button[kind="primary"]:hover,
+    button[kind="primary"]:hover {
+        background-color: var(--miaa-blue-hover) !important;
+        border-color: var(--miaa-blue-hover) !important;
+        color: #ffffff !important;
+    }
+
+    /* Checkboxes marcados */
+    [data-testid="stCheckbox"] input:checked + div,
+    [data-testid="stCheckbox"] [aria-checked="true"],
+    [data-testid="stCheckbox"] label span[data-baseweb="checkbox"] > div {
+        background-color: var(--miaa-blue) !important;
+        border-color: var(--miaa-blue) !important;
+    }
+
+    /* Tags / chips de multiselect (periodos y filtros seleccionados) */
+    [data-testid="stMultiSelect"] [data-baseweb="tag"],
+    [data-baseweb="tag"] {
+        background-color: var(--miaa-blue) !important;
+        color: #ffffff !important;
+        border-color: var(--miaa-blue) !important;
+    }
+    [data-testid="stMultiSelect"] [data-baseweb="tag"] *,
+    [data-baseweb="tag"] * {
+        color: #ffffff !important;
+        fill: #ffffff !important;
+    }
+
+    /* Focos y barras de progreso */
+    [data-baseweb="select"] > div:focus-within,
+    .stTextInput > div > div:focus-within,
+    .stNumberInput > div > div:focus-within {
+        border-color: var(--miaa-blue) !important;
+        box-shadow: 0 0 0 1px var(--miaa-blue) !important;
+    }
+    [data-testid="stProgressBar"] > div > div > div {
+        background-color: var(--miaa-blue) !important;
+    }
+
     .kpi-grid {
         display: grid;
         grid-template-columns: repeat(4, minmax(0, 1fr));
