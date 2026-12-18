@@ -3,6 +3,7 @@
 # Sirve para inicializar dependencias, configurar el favicon y ancho completo,
 # aplicar el tema claro institucional con tarjetas KPI visuales y preparar caché.
 # ==============================================================================
+from copy import deepcopy
 from datetime import datetime
 import gzip
 import hashlib
@@ -18,6 +19,7 @@ import altair as alt
 import numpy as np
 import openpyxl
 import pandas as pd
+import plotly.graph_objects as go
 import pydeck as pdk
 import streamlit as st
 from shapely.geometry import Point, shape
@@ -155,6 +157,76 @@ PERIODOS_ALIASES_CAMPOS: dict[str, list[str]] = {
         "Lectura Anterior",
     ],
 }
+
+WB_VALID_RANGES: dict[str, tuple[int, int]] = {
+    "DOMESTICO A": (1, 450),
+    "DOMESTICO B": (1, 550),
+    "DOMESTICO C": (1, 600),
+    "DOMESTICO AA": (1, 400),
+    "DOMESTICO RURAL": (1, 500),
+    "DOMESTICO RURAL Grandes consumidores": (1, 2000),
+    "DOMESTICO A Grandes consumidores": (1, 3000),
+    "DOMESTICO B Grandes consumidores": (1, 4000),
+    "DOMESTICO C Grandes consumidores": (1, 5000),
+    "COMERCIAL": (1, 1000),
+    "COMERCIAL Grandes consumidores": (1, 3500),
+    "INDUSTRIAL": (1, 2000),
+    "INDUSTRIAL Grandes consumidores": (1, 5000),
+    "INDUSTRIAL DESARROLLADORES": (1, 3500),
+    "INDUSTRIAL DESARROLLADORES Grandes consumidores": (1, 10000),
+    "OFICINAS DE GOBIERNO": (1, 1000),
+    "OFICINAS DE GOBIERNO Grandes consumidores": (1, 3000),
+    "OFICINAS DE GOBIERNO Y MERCADOS MUNICIPALES": (1, 5000),
+    "OFICINAS DE GOBIERNO Y MERCADOS MUNICIPALES Grandes consumidores": (1, 5000),
+    "OFICINAS DE GOBIERNO Y MERCADOS MUNICIPALES  Grandes consumidores": (1, 5000),
+    "OFICINAS DE GOBIERNO Y MERCADOS MUNICIPALES Y ESTATALES Grandes consumidores": (1, 5000),
+    "OFICINAS DE GOBIERNO Y MERCADOS MUNICIPALES Y ESTATALES": (1, 5000),
+    "HOSPITALES Grandes consumidores": (1, 15000),
+    "HOSPITALES PUBLICOS Grandes consumidores": (1, 20000),
+    "ESCUELAS Grandes consumidores": (1, 2000),
+    "ESCUELAS PUBLICAS": (1, 2000),
+    "ESCUELAS PUBLICAS Grandes consumidores": (1, 2000),
+    "PARQUES Y JARDINES Grandes consumidores": (1, 3500),
+    "MIXTA  AA": (1, 500),
+    "MIXTA AA": (1, 500),
+    "MIXTA  A": (1, 500),
+    "MIXTA A": (1, 500),
+    "MIXTA B": (1, 500),
+    "MIXTA C": (1, 500),
+    "MIXTA  A Grandes consumidores": (1, 1500),
+    "MIXTA B Grandes consumidores": (1, 1500),
+    "MIXTA C Grandes consumidores": (1, 1500),
+}
+
+WB_DEFAULT_AVG_CONSUMPTIONS: dict[str, float] = {
+    "COMERCIAL": 15.92,
+    "COMERCIAL Grandes consumidores": 73.09,
+    "DOMESTICO A": 12.52,
+    "DOMESTICO A Grandes consumidores": 95.67,
+    "DOMESTICO AA": 12.52,
+    "DOMESTICO B": 15.29,
+    "DOMESTICO B Grandes consumidores": 198.51,
+    "DOMESTICO C": 20.71,
+    "DOMESTICO C Grandes consumidores": 463.94,
+    "DOMESTICO RURAL": 33.71,
+    "ESCUELAS PUBLICAS": 156.50,
+    "ESCUELAS PUBLICAS Grandes consumidores": 156.50,
+    "HOSPITALES PUBLICOS Grandes consumidores": 721.50,
+    "INDUSTRIAL": 12.73,
+    "INDUSTRIAL DESARROLLADORES Grandes consumidores": 1002.66,
+    "INDUSTRIAL Grandes consumidores": 158.70,
+    "MIXTA  AA": 16.0,
+    "MIXTA A": 17.00,
+    "MIXTA A Grandes consumidores": 46.07,
+    "MIXTA B": 17.80,
+    "MIXTA B Grandes consumidores": 47.07,
+    "MIXTA C": 21.11,
+    "MIXTA C Grandes consumidores": 48.07,
+    "OFICINAS DE GOBIERNO Y MERCADOS MUNICIPALES": 110.77,
+    "OFICINAS DE GOBIERNO Y MERCADOS MUNICIPALES Grandes consumidores": 110.77,
+    "PARQUES Y JARDINES Grandes consumidores": 158.17,
+}
+WB_DEFAULT_METER_ERROR = -0.11
 
 st.set_page_config(
     page_title="Mapa de Usuarios y Sectores — MIAA",
@@ -1375,9 +1447,6 @@ def render_pestana_subir_padron():
 
 # ==============================================================================
 # SECCIÓN 6D: Pestaña "Subir Periodos de Facturación" ("Usuarios"."Periodos_facturacion")
-# Prioriza el reporte de volumen facturado (principal) para todos los campos que
-# contenga (incluyendo "Volumen facturado") y usa el reporte de estado de cuenta
-# (complemento) únicamente para completar campos faltantes o nulos.
 # ==============================================================================
 def _clave_orden_periodo(periodo: str) -> tuple[int, int, str]:
     s = str(periodo or "").strip()
@@ -2253,6 +2322,525 @@ def render_pestana_periodos_facturacion():
 
 
 # ==============================================================================
+# SECCIÓN 6E: Pestaña "Balance Hídrico" desde "Usuarios"."Periodos_facturacion"
+# ==============================================================================
+def _wb_metering_error(orig_vol: float, error: float) -> float:
+    return orig_vol / (1.0 + error)
+
+
+def _wb_validate_consumption_series(
+    diferencia: pd.Series,
+    nivel_categoria: pd.Series,
+) -> pd.Series:
+    consumo = pd.to_numeric(diferencia, errors="coerce")
+    cats = nivel_categoria.fillna("").astype(str).str.strip()
+
+    max_por_cat = cats.map(lambda c: WB_VALID_RANGES.get(c, (None, None))[1])
+    max_num = pd.to_numeric(max_por_cat, errors="coerce")
+
+    es_valido = (
+        consumo.notna()
+        & (consumo >= 0)
+        & ~((consumo > 0) & (consumo < 1))
+        & max_num.notna()
+        & (consumo <= max_num)
+    )
+    return consumo.where(es_valido, np.nan)
+
+
+def _wb_analyse_period_df(
+    dataframe: pd.DataFrame,
+    avg_meter_error: float = WB_DEFAULT_METER_ERROR,
+    avg_consumptions: dict[str, float] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    consumos_map = avg_consumptions or WB_DEFAULT_AVG_CONSUMPTIONS
+    df = dataframe.copy()
+    initial_len = len(df)
+
+    tarifa_s = df.get("Tarifa", pd.Series("", index=df.index)).fillna("").astype(str)
+    cat_s = df.get("Categoría", pd.Series("", index=df.index)).fillna("").astype(str).str.strip()
+
+    df["Nivel"] = tarifa_s.str.replace(r"\([^)]*\)", "", regex=True).str.strip()
+    df["Nivel_categoria"] = (df["Nivel"] + " " + cat_s).str.strip()
+
+    df = df[df["Nivel_categoria"] != "POZO PROPIO DESCARGAS Grandes consumidores"].copy()
+    if df.empty:
+        billing_period = (
+            str(dataframe[CAMPO_PERIODO].iloc[0]).strip()
+            if CAMPO_PERIODO in dataframe.columns and not dataframe.empty
+            else "N/D"
+        )
+        empty_wb = pd.DataFrame(
+            [
+                {
+                    "Periodo": billing_period,
+                    "Usuarios totales": 0,
+                    "Tomas totales": 0,
+                    "Q_F_med": 0.0,
+                    "Q_F_nomed": 0.0,
+                    "Q_NF_med": 0.0,
+                    "Q_NF_nomed": 0.0,
+                    "Error_CF": 0.0,
+                    "Error_med": 0.0,
+                    "Total_wb": 0.0,
+                    "Volumen_facturado": 0.0,
+                    "Monto_facturado": 0.0,
+                    "Monto_recaudado": 0.0,
+                    "%_reading": 0.0,
+                    "Usuarios_cons_cero": 0,
+                }
+            ]
+        )
+        return empty_wb, pd.DataFrame()
+
+    lec_act = pd.to_numeric(
+        df.get("LectActual", df.get("Lec Actual", pd.Series(np.nan, index=df.index))),
+        errors="coerce",
+    )
+    lec_ant = pd.to_numeric(
+        df.get("LecAnterior", df.get("Lec Anterior", pd.Series(np.nan, index=df.index))),
+        errors="coerce",
+    )
+    tecnica = df.get("Técnica de consumo", pd.Series("", index=df.index)).fillna("").astype(str).str.strip()
+
+    diferencia = np.where(
+        (tecnica == "MEDIDO")
+        & (lec_act >= lec_ant)
+        & (lec_act > 0)
+        & (lec_ant >= 0),
+        lec_act - lec_ant,
+        np.nan,
+    )
+    df["Diferencia_lecturas"] = diferencia
+
+    if "Caso29UniFactsMasUno" in df.columns:
+        caso_num = pd.to_numeric(df["Caso29UniFactsMasUno"], errors="coerce")
+        df["Numero_tomas"] = np.where(caso_num > 1, caso_num, 1.0)
+        df["Numero_tomas"] = pd.to_numeric(df["Numero_tomas"], errors="coerce").fillna(1.0).astype(int)
+    elif "Numero_tomas" not in df.columns:
+        df["Numero_tomas"] = 1
+
+    df["Consumo Medido"] = _wb_validate_consumption_series(
+        df["Diferencia_lecturas"], df["Nivel_categoria"]
+    )
+
+    vol_fact = pd.to_numeric(
+        df.get("Volumen facturado", pd.Series(0.0, index=df.index))
+        .astype(str)
+        .str.replace(",", "", regex=False),
+        errors="coerce",
+    ).fillna(0.0)
+    importe = pd.to_numeric(
+        df.get("Importe Serv. Periodo", pd.Series(0.0, index=df.index))
+        .astype(str)
+        .str.replace(",", "", regex=False),
+        errors="coerce",
+    ).fillna(0.0)
+    estatus1 = df.get("Estatus1", pd.Series("", index=df.index)).fillna("").astype(str).str.strip()
+    categoria = df.get("Categoría", pd.Series("", index=df.index)).fillna("").astype(str).str.strip()
+
+    df["Consumo fact_calc"] = np.where(
+        df["Consumo Medido"].notna(),
+        df["Consumo Medido"],
+        np.where(
+            df["Nivel_categoria"] == "DOMESTICO RURAL",
+            30.0,
+            np.where(vol_fact > 10.0, vol_fact, 10.0),
+        )
+        * df["Numero_tomas"],
+    )
+
+    consumo_cat = df["Nivel_categoria"].map(consumos_map)
+    consumo_niv = df["Nivel"].map(consumos_map)
+
+    df["Consumo Determinado"] = np.where(
+        df["Consumo Medido"].notna(),
+        df["Consumo Medido"],
+        np.where(
+            categoria != "Grandes consumidores",
+            consumo_cat * df["Numero_tomas"],
+            np.where(
+                df["Numero_tomas"] > 1,
+                consumo_niv * df["Numero_tomas"],
+                consumo_cat,
+            ),
+        ),
+    )
+    df["Consumo Determinado"] = pd.to_numeric(df["Consumo Determinado"], errors="coerce").round(2)
+
+    cons_det_num = pd.to_numeric(df["Consumo Determinado"], errors="coerce")
+    cons_fact_num = pd.to_numeric(df["Consumo fact_calc"], errors="coerce")
+    med_notna = df["Consumo Medido"].notna()
+
+    df["Q_F_med"] = np.where((importe > 0) & med_notna, cons_det_num, np.nan)
+    df["Q_NF_med"] = np.where((importe == 0) & med_notna, cons_det_num, np.nan)
+    df["Q_F_nomed"] = np.where(
+        (importe > 0) & (~med_notna),
+        np.where(cons_fact_num >= cons_det_num, cons_det_num, cons_fact_num),
+        np.nan,
+    )
+    df["Q_NF_nomed"] = np.where(
+        (importe == 0) & (~med_notna),
+        np.where(cons_fact_num >= cons_det_num, cons_det_num, cons_fact_num),
+        np.nan,
+    )
+    df["Error_CF"] = np.where(
+        cons_fact_num < cons_det_num,
+        cons_det_num - cons_fact_num,
+        np.nan,
+    )
+
+    total_users = len(df)
+    total_ws_conn = int(df["Numero_tomas"].sum())
+    _ = initial_len - total_users
+    successful_reads = int(med_notna.sum())
+    zero_consumptions = int((df["Consumo Medido"] == 0).sum())
+    reading_efficiency = round((successful_reads / total_users * 100.0), 2) if total_users else 0.0
+
+    qf_med = float(pd.to_numeric(df["Q_F_med"], errors="coerce").sum())
+    qf_nomed = float(pd.to_numeric(df["Q_F_nomed"], errors="coerce").sum())
+    qnf_med = float(pd.to_numeric(df["Q_NF_med"], errors="coerce").sum())
+    qnf_nomed = float(pd.to_numeric(df["Q_NF_nomed"], errors="coerce").sum())
+    error_cf = float(pd.to_numeric(df["Error_CF"], errors="coerce").sum())
+
+    metered_eff_cons = float(pd.to_numeric(df["Consumo Medido"], errors="coerce").sum())
+    adjustment_volume = _wb_metering_error(metered_eff_cons, avg_meter_error) - metered_eff_cons
+    total_billed_amount = float(importe.sum())
+    sum_revenue = float(importe.loc[estatus1 == "Pagada"].sum())
+    total_billed_volume = float(cons_fact_num.sum())
+    wb_sum = qf_med + qf_nomed + qnf_med + qnf_nomed + error_cf
+
+    billing_period = str(df[CAMPO_PERIODO].iloc[0]).strip() if CAMPO_PERIODO in df.columns else "N/D"
+
+    df_wb = pd.DataFrame(
+        [
+            {
+                "Periodo": billing_period,
+                "Usuarios totales": total_users,
+                "Tomas totales": total_ws_conn,
+                "Q_F_med": round(qf_med, 2),
+                "Q_F_nomed": round(qf_nomed, 2),
+                "Q_NF_med": round(qnf_med, 2),
+                "Q_NF_nomed": round(qnf_nomed, 2),
+                "Error_CF": round(error_cf, 2),
+                "Error_med": round(adjustment_volume, 0),
+                "Total_wb": round(wb_sum, 0),
+                "Volumen_facturado": round(total_billed_volume, 0),
+                "Monto_facturado": round(total_billed_amount, 0),
+                "Monto_recaudado": round(sum_revenue, 0),
+                "%_reading": reading_efficiency,
+                "Usuarios_cons_cero": zero_consumptions,
+            }
+        ]
+    )
+
+    df_med_pos = df[pd.to_numeric(df["Consumo Medido"], errors="coerce") > 0]
+    grp_tot = df.groupby("Nivel_categoria").size().rename("Us_totales")
+    if df_med_pos.empty:
+        stats_table = grp_tot.reset_index()
+        stats_table["Consumo_promedio"] = 0.0
+        stats_table["Mediana"] = 0.0
+        stats_table["Us_medidos"] = 0
+        stats_table["% med_categoria"] = 0.0
+    else:
+        grp_med = (
+            df_med_pos.groupby("Nivel_categoria")["Consumo Medido"]
+            .agg(Consumo_promedio="mean", Mediana="median", Us_medidos="count")
+            .reset_index()
+        )
+        stats_table = grp_tot.reset_index().merge(grp_med, on="Nivel_categoria", how="left")
+        stats_table["Consumo_promedio"] = stats_table["Consumo_promedio"].fillna(0.0).round(2)
+        stats_table["Mediana"] = stats_table["Mediana"].fillna(0.0).round(2)
+        stats_table["Us_medidos"] = stats_table["Us_medidos"].fillna(0).astype(int)
+        stats_table["% med_categoria"] = (
+            stats_table["Us_medidos"] / stats_table["Us_totales"].replace(0, np.nan) * 100.0
+        ).fillna(0.0).round(2)
+        stats_table = stats_table.sort_values(by="Consumo_promedio", ascending=False).reset_index(drop=True)
+
+    return df_wb, stats_table
+
+
+def cargar_periodos_facturacion_bd(periodos: list[str]) -> pd.DataFrame:
+    limpios = [str(p).strip() for p in periodos if str(p).strip()]
+    if not limpios:
+        return pd.DataFrame()
+
+    engine = get_engine()
+    query = text(
+        f"""
+        SELECT
+            "Predio",
+            "Medidor",
+            "Medidor marca",
+            "Colonia",
+            "Estatus",
+            "Situacion",
+            "Periodo",
+            "Estatus1",
+            "Técnica de consumo",
+            "LectActual",
+            "LecAnterior",
+            "Volumen facturado",
+            "Caso29UniFactsMasUno",
+            "Tarifa",
+            "Categoría",
+            "Importe Serv. Periodo"
+        FROM "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"
+        WHERE BTRIM("Periodo"::text) = ANY(:periodos);
+        """
+    )
+
+    chunks = []
+    with engine.connect() as conn:
+        for chunk in pd.read_sql(query, conn, params={"periodos": limpios}, chunksize=150_000):
+            chunks.append(chunk)
+
+    if not chunks:
+        return pd.DataFrame()
+    df = pd.concat(chunks, ignore_index=True)
+    df[CAMPO_PERIODO] = df[CAMPO_PERIODO].fillna("").astype(str).str.strip()
+    return df
+
+
+def render_pestana_balance_hidrico():
+    _init_consola()
+    st.subheader(f'Cálculo de Balance Hídrico desde "{PERIODOS_SCHEMA}"."{PERIODOS_TABLE}"')
+
+    refresh_token = int(st.session_state.get("periodos_resumen_refresh", 0))
+    try:
+        df_resumen_bd = obtener_resumen_periodos_bd(refresh_token=refresh_token)
+    except Exception as exc:
+        df_resumen_bd = pd.DataFrame(columns=["Periodo", "Registros", "Volumen_m3", "Importe_$"])
+        st.warning(f"No se pudo consultar el catálogo de periodos en BD: {exc}")
+
+    periodos_disponibles = (
+        [p for p in df_resumen_bd["Periodo"].astype(str).tolist() if p and p != "Sin periodo"]
+        if not df_resumen_bd.empty
+        else []
+    )
+
+    if "wb_pg_consumptions" not in st.session_state:
+        st.session_state.wb_pg_consumptions = deepcopy(WB_DEFAULT_AVG_CONSUMPTIONS)
+
+    col_izq, col_der = st.columns([2.3, 1], gap="medium")
+    consola_wb_slot = None
+
+    with col_izq:
+        with st.container(border=True):
+            if not periodos_disponibles:
+                st.info(
+                    'No hay periodos cargados en "Usuarios"."Periodos_facturacion". '
+                    'Súbelos primero en la pestaña "Subir Periodos de Facturación".'
+                )
+                return
+
+            periodos_elegidos = st.multiselect(
+                "Elige los periodos a analizar",
+                options=periodos_disponibles,
+                default=[periodos_disponibles[-1]],
+                key="ms_wb_periodos_bd",
+            )
+
+            c_err, c_cat, c_est = st.columns(3, gap="medium")
+            with c_err:
+                avg_meter_error_pct = st.number_input(
+                    "Error promedio del medidor (%)",
+                    value=float(WB_DEFAULT_METER_ERROR * 100.0),
+                    step=0.5,
+                    format="%.2f",
+                    key="num_wb_meter_error_pct",
+                )
+            with c_cat:
+                filtro_categoria = st.multiselect(
+                    "Filtrar Categoría (opcional)",
+                    options=["Doméstico", "Grandes consumidores", "Comercial", "Industrial"],
+                    default=[],
+                    key="ms_wb_filtro_cat",
+                )
+            with c_est:
+                filtro_estatus = st.multiselect(
+                    "Filtrar Estatus1 (opcional)",
+                    options=["Pagada", "Pendiente", "Cancelada"],
+                    default=[],
+                    key="ms_wb_filtro_est",
+                )
+
+            with st.expander("Consumos promedio por tipo de usuario (m³/periodo)", expanded=False):
+                df_cons_init = pd.DataFrame(
+                    list(st.session_state.wb_pg_consumptions.items()),
+                    columns=["Tipo de usuario", "Consumo promedio"],
+                )
+                df_cons_edit = st.data_editor(
+                    df_cons_init,
+                    hide_index=True,
+                    use_container_width=True,
+                    num_rows="dynamic",
+                    height=220,
+                    key="editor_wb_consumptions_pg",
+                )
+                if st.button("Guardar consumos promedio", key="btn_guardar_cons_wb"):
+                    nuevo_map: dict[str, float] = {}
+                    for row in df_cons_edit.itertuples(index=False):
+                        nombre = str(getattr(row, "_0", "") or "").strip()
+                        val = pd.to_numeric(getattr(row, "_1", np.nan), errors="coerce")
+                        if nombre and pd.notna(val) and float(val) >= 0:
+                            nuevo_map[nombre] = float(val)
+                    if nuevo_map:
+                        st.session_state.wb_pg_consumptions = nuevo_map
+                        st.success(f"Se guardaron {len(nuevo_map)} categorías de consumo promedio.")
+
+            calcular_click = st.button(
+                "⚖️ Calcular Balance Hídrico para periodos seleccionados",
+                type="primary",
+                use_container_width=True,
+                disabled=len(periodos_elegidos) == 0,
+                key="btn_calcular_wb_bd",
+            )
+
+    with col_der:
+        st.caption("🖥 CONSOLA DE REGISTROS")
+        consola_wb_slot = st.empty()
+        _render_consola_en_slot(consola_wb_slot)
+        if st.button("🧹 Limpiar consola", use_container_width=True, key="btn_limpiar_consola_wb"):
+            ahora = datetime.now(TZ_CDMX).strftime("%d/%m/%Y %H:%M:%S")
+            st.session_state.consola_logs = [
+                {"hora": ahora, "nivel": "INFO", "mensaje": "Consola limpiada."}
+            ]
+            _render_consola_en_slot(consola_wb_slot)
+
+    if calcular_click:
+        t0 = time.perf_counter()
+        prog_wb = st.progress(0.0)
+        estado_wb = st.empty()
+        try:
+            periodos_ordenados = sorted(periodos_elegidos, key=_clave_orden_periodo)
+            log_consola(
+                f"Consultando Periodos_facturacion para Balance Hídrico: {', '.join(periodos_ordenados)}...",
+                "BD",
+            )
+            _render_consola_en_slot(consola_wb_slot)
+            _actualizar_progreso(prog_wb, estado_wb, 0.15, "Cargando registros desde PostgreSQL...")
+
+            df_bd = cargar_periodos_facturacion_bd(periodos_ordenados)
+            if df_bd.empty:
+                st.warning("No se encontraron filas en BD para los periodos seleccionados.")
+                return
+
+            if filtro_categoria and "Categoría" in df_bd.columns:
+                df_bd = df_bd[df_bd["Categoría"].isin(filtro_categoria)].copy()
+            if filtro_estatus and "Estatus1" in df_bd.columns:
+                df_bd = df_bd[df_bd["Estatus1"].isin(filtro_estatus)].copy()
+
+            if df_bd.empty:
+                st.warning("Ningún registro cumplió los filtros seleccionados.")
+                return
+
+            filas_wb = []
+            stats_por_periodo = {}
+            avg_err = float(avg_meter_error_pct) / 100.0
+            cons_map = st.session_state.wb_pg_consumptions
+
+            for idx_p, per in enumerate(periodos_ordenados, start=1):
+                sub_df = df_bd[df_bd[CAMPO_PERIODO] == per]
+                if sub_df.empty:
+                    continue
+                pct = 0.20 + 0.75 * (idx_p / max(len(periodos_ordenados), 1))
+                _actualizar_progreso(prog_wb, estado_wb, pct, f"Calculando periodo {per}...")
+                df_wb_p, df_stats_p = _wb_analyse_period_df(
+                    sub_df,
+                    avg_meter_error=avg_err,
+                    avg_consumptions=cons_map,
+                )
+                filas_wb.append(df_wb_p)
+                if not df_stats_p.empty:
+                    df_stats_p.insert(0, "Periodo", per)
+                    stats_por_periodo[per] = df_stats_p
+
+            df_wb_consolidado = pd.concat(filas_wb, ignore_index=True) if filas_wb else pd.DataFrame()
+            df_stats_consolidado = (
+                pd.concat(list(stats_por_periodo.values()), ignore_index=True)
+                if stats_por_periodo
+                else pd.DataFrame()
+            )
+
+            st.session_state["wb_pg_resultados"] = df_wb_consolidado
+            st.session_state["wb_pg_stats"] = df_stats_consolidado
+            st.session_state["wb_pg_periodos"] = periodos_ordenados
+
+            dt = time.perf_counter() - t0
+            _actualizar_progreso(
+                prog_wb,
+                estado_wb,
+                1.0,
+                f"Balance Hídrico completado en {dt:.2f}s ({len(df_wb_consolidado)} periodo(s)).",
+            )
+            log_consola(
+                f"Balance Hídrico calculado en {dt:.2f}s para {', '.join(periodos_ordenados)} "
+                f"({len(df_bd):,} filas analizadas).",
+                "OK",
+            )
+            _render_consola_en_slot(consola_wb_slot)
+        except Exception as exc:
+            log_consola(f"Error en Balance Hídrico: {exc}", "WARN")
+            st.error(f"Error al calcular el Balance Hídrico: {exc}")
+            return
+
+    df_res = st.session_state.get("wb_pg_resultados")
+    if isinstance(df_res, pd.DataFrame) and not df_res.empty:
+        st.divider()
+        m1, m2, m3, m4 = st.columns(4)
+        with m1:
+            st.metric("Total WB (m³)", f"{df_res['Total_wb'].sum():,.0f}")
+        with m2:
+            st.metric("Volumen facturado (m³)", f"{df_res['Volumen_facturado'].sum():,.0f}")
+        with m3:
+            st.metric("Monto facturado ($)", f"${df_res['Monto_facturado'].sum():,.0f}")
+        with m4:
+            st.metric("Eficiencia lectura prom. (%)", f"{df_res['%_reading'].mean():,.2f} %")
+
+        st.dataframe(df_res, use_container_width=True, hide_index=True)
+
+        fig = go.Figure()
+        componentes = [
+            ("Q_F_med", "Facturado medido"),
+            ("Q_F_nomed", "Facturado no medido"),
+            ("Q_NF_med", "No facturado medido"),
+            ("Q_NF_nomed", "No facturado no medido"),
+            ("Error_CF", "Error cuota fija"),
+        ]
+        for col_c, label_c in componentes:
+            if col_c in df_res.columns:
+                fig.add_trace(
+                    go.Bar(
+                        name=label_c,
+                        x=df_res["Periodo"].astype(str),
+                        y=pd.to_numeric(df_res[col_c], errors="coerce").fillna(0.0),
+                    )
+                )
+        fig.update_layout(
+            barmode="stack",
+            title="Componentes del Balance Hídrico por periodo (m³)",
+            xaxis_title="Periodo",
+            yaxis_title="Volumen (m³)",
+            height=380,
+        )
+        st.plotly_chart(fig, use_container_width=True)
+
+        st.download_button(
+            "Descargar resultados Balance Hídrico (CSV)",
+            data=df_res.to_csv(index=False).encode("utf-8-sig"),
+            file_name="balance_hidrico_periodos.csv",
+            mime="text/csv",
+            key="btn_descargar_wb_csv",
+        )
+
+        df_stats = st.session_state.get("wb_pg_stats")
+        if isinstance(df_stats, pd.DataFrame) and not df_stats.empty:
+            with st.expander("Estadísticas por Nivel_categoria y periodo", expanded=False):
+                st.dataframe(df_stats, use_container_width=True, hide_index=True)
+
+
+# ==============================================================================
 # SECCIÓN 7: Tarjetas KPI, mapa Pydeck seleccionable y consola a la derecha
 # ==============================================================================
 def _render_kpi_cards(
@@ -2681,10 +3269,11 @@ if btn_recargar:
     st.cache_data.clear()
     st.rerun()
 
-tab_padron, tab_periodos, tab_mapa = st.tabs(
+tab_padron, tab_periodos, tab_wb, tab_mapa = st.tabs(
     [
         "📤 Subir Padrón a PostgreSQL",
         "📊 Subir Periodos de Facturación",
+        "⚖️ Balance Hídrico",
         "🗺️ Mapa y Sectores",
     ]
 )
@@ -2694,6 +3283,9 @@ with tab_padron:
 
 with tab_periodos:
     render_pestana_periodos_facturacion()
+
+with tab_wb:
+    render_pestana_balance_hidrico()
 
 with tab_mapa:
     if not st.session_state.mapa_datos_cargados:
