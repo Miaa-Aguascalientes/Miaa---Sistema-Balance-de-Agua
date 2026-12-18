@@ -1,2 +1,8 @@
+[theme]
+primaryColor = "#0077ff"
+backgroundColor = "#f4f7fb"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#0f172a"
+
 [server]
 maxMessageSize = 512
